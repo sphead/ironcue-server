@@ -1,0 +1,66 @@
+name: Deploy API
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Check the Cloudflare secrets are set
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Find or create the database
+        run: |
+          set -euo pipefail
+          find_id() { npx wrangler d1 list --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const db=JSON.parse(s).find(d=>d.name==="ironcue");process.stdout.write(db?db.uuid:"")})'; }
+          ID=$(find_id)
+          if [ -z "$ID" ]; then
+            echo "Creating D1 database 'ironcue'"
+            npx wrangler d1 create ironcue --location enam
+            ID=$(find_id)
+          fi
+          [ -n "$ID" ] || { echo "::error::Could not find or create the database"; exit 1; }
+          sed -i "s/__D1_DATABASE_ID__/$ID/" wrangler.toml
+
+      - name: Apply database migrations
+        run: npx wrangler d1 migrations apply ironcue --remote
+
+      - name: Deploy
+        run: npx wrangler deploy
+
+      - name: Smoke test
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS https://api.ironcue.app/health | tee /tmp/h.json | grep -q '"ok":true'; then
+              echo; echo "API is live"; exit 0
+            fi
+            echo "Waiting for api.ironcue.app ($i)"; sleep 15
+          done
+          echo "::warning::Deployed, but api.ironcue.app did not answer yet (a new domain's certificate can take a few minutes)."

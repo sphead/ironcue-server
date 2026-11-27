@@ -1,0 +1,20 @@
+name = "ironcue-api"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+# No *.workers.dev address: the API is only reachable at api.ironcue.app.
+workers_dev = false
+preview_urls = false
+
+routes = [
+  { pattern = "api.ironcue.app", custom_domain = true }
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ironcue"
+# Filled in by the deploy workflow (it creates the database the first time).
+database_id = "__D1_DATABASE_ID__"
+migrations_dir = "migrations"
+
+[observability]
+enabled = true

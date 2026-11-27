@@ -1,0 +1,29 @@
+{
+  "name": "ironcue-server",
+  "version": "1.0.0",
+  "description": "Ironcue API (Cloudflare Workers + D1)",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sphead/ironcue-server.git"
+  },
+  "author": "",
+  "license": "UNLICENSED",
+  "bugs": {
+    "url": "https://github.com/sphead/ironcue-server/issues"
+  },
+  "homepage": "https://github.com/sphead/ironcue-server#readme",
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.168.0"
+  },
+  "private": true
+}
