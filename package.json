@@ -8,7 +8,8 @@
   "scripts": {
     "typecheck": "tsc",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.ts"
   },
   "repository": {
     "type": "git",
@@ -25,5 +26,6 @@
     "typescript": "^7.0.2",
     "wrangler": "^4.168.0"
   },
-  "private": true
+  "private": true,
+  "type": "module"
 }

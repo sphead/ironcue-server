@@ -3,6 +3,7 @@ name: Deploy API
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -28,8 +29,11 @@ jobs:
       - run: npm ci
       - name: Type check
         run: npm run typecheck
+      - name: Tests
+        run: npm test
 
       - name: Check the Cloudflare secrets are set
+        if: github.event_name != 'pull_request'
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in Settings > Secrets and variables > Actions."
@@ -37,6 +41,7 @@ jobs:
           fi
 
       - name: Find or create the database
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           find_id() { npx wrangler d1 list --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const db=JSON.parse(s).find(d=>d.name==="ironcue");process.stdout.write(db?db.uuid:"")})'; }
@@ -50,12 +55,15 @@ jobs:
           sed -i "s/__D1_DATABASE_ID__/$ID/" wrangler.toml
 
       - name: Apply database migrations
+        if: github.event_name != 'pull_request'
         run: npx wrangler d1 migrations apply ironcue --remote
 
       - name: Deploy
+        if: github.event_name != 'pull_request'
         run: npx wrangler deploy
 
       - name: Smoke test
+        if: github.event_name != 'pull_request'
         run: |
           for i in $(seq 1 20); do
             if curl -fsS https://api.ironcue.app/health | tee /tmp/h.json | grep -q '"ok":true'; then

@@ -1,0 +1,87 @@
+import type { Env } from "./index.ts";
+
+const SESSION_DAYS = 180;
+
+function b64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export interface User {
+  id: string;
+  display_name: string;
+  email: string | null;
+  created_at: number;
+}
+
+/** Finds the account linked to this provider identity, or creates one. */
+export async function upsertUser(
+  env: Env,
+  provider: "google" | "apple",
+  subject: string,
+  email: string | null,
+  name: string,
+): Promise<{ user: User; created: boolean }> {
+  const now = Date.now();
+  const existing = await env.DB.prepare(
+    "SELECT u.id, u.display_name, u.email, u.created_at FROM identities i JOIN users u ON u.id = i.user_id WHERE i.provider = ? AND i.subject = ? AND u.deleted_at IS NULL",
+  )
+    .bind(provider, subject)
+    .first<User>();
+  if (existing) {
+    // Keep the email current (people change it on Google); keep a name the user may have set.
+    if (email && email !== existing.email) {
+      await env.DB.prepare("UPDATE users SET email = ? WHERE id = ?").bind(email, existing.id).run();
+      existing.email = email;
+    }
+    return { user: existing, created: false };
+  }
+  const id = crypto.randomUUID();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO users (id, display_name, email, created_at) VALUES (?, ?, ?, ?)").bind(id, name, email, now),
+    env.DB.prepare("INSERT INTO identities (provider, subject, user_id, created_at) VALUES (?, ?, ?, ?)").bind(provider, subject, id, now),
+  ]);
+  return { user: { id, display_name: name, email, created_at: now }, created: true };
+}
+
+export async function createSession(env: Env, userId: string, device: string): Promise<{ token: string; expiresAt: number }> {
+  const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const now = Date.now();
+  const expiresAt = now + SESSION_DAYS * 86_400_000;
+  await env.DB.prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at, device) VALUES (?, ?, ?, ?, ?)")
+    .bind(await sha256Hex(token), userId, now, expiresAt, device.slice(0, 60))
+    .run();
+  return { token, expiresAt };
+}
+
+/** The signed-in user for a request's "Authorization: Bearer <token>", or null. */
+export async function authenticate(env: Env, request: Request): Promise<{ user: User; tokenHash: string } | null> {
+  const m = /^Bearer ([A-Za-z0-9_-]{20,100})$/.exec(request.headers.get("authorization") ?? "");
+  if (!m) return null;
+  const tokenHash = await sha256Hex(m[1]);
+  const user = await env.DB.prepare(
+    "SELECT u.id, u.display_name, u.email, u.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL",
+  )
+    .bind(tokenHash, Date.now())
+    .first<User>();
+  return user ? { user, tokenHash } : null;
+}
+
+export async function deleteSession(env: Env, tokenHash: string): Promise<void> {
+  await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+}
+
+/** Permanently deletes the account and everything linked to it. */
+export async function deleteAccount(env: Env, userId: string): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM identities WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
+  ]);
+}
