@@ -10,11 +10,27 @@ let proxy: Awaited<ReturnType<typeof getPlatformProxy<Env>>>;
 let env: Env;
 let sign: (c: Record<string, unknown>) => Promise<string>;
 let keys: (kid: string) => Promise<Jwk | undefined>;
+
+// A stand-in for Google Play: purchase tokens map to subscriptions the test sets up.
+import type { PlayApi, PlaySubscription } from "../src/play.ts";
+const playSubs = new Map<string, PlaySubscription>();
+const acked: string[] = [];
+let playDown = false;
+const fakePlay: PlayApi = {
+  async getSubscription(t) {
+    if (playDown) throw new Error("down");
+    return playSubs.get(t) ?? null;
+  },
+  async acknowledge(_p, t) {
+    acked.push(t);
+  },
+};
 const enc = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 
 before(async () => {
   proxy = await getPlatformProxy<Env>({ persist: false });
-  env = proxy.env;
+  // Rate limits are tested separately with a fake limiter.
+  env = { ...proxy.env, RL_API: undefined, RL_AUTH: undefined, RL_SENSITIVE: undefined };
   for (const f of readdirSync("migrations").sort()) {
     for (const stmt of readFileSync(`migrations/${f}`, "utf8").replace(/--.*$/gm, "").split(";").map((s) => s.trim()).filter(Boolean)) {
       await env.DB.prepare(stmt).run();
@@ -49,8 +65,7 @@ const put = (token: string, base: number, bytes: Uint8Array) =>
       body: bytes,
     }),
     env,
-    keys,
-    keys,
+    { googleKeys: keys, appleKeys: keys, play: fakePlay },
   );
 
 const call = (method: string, path: string, opts: { token?: string; body?: unknown } = {}) =>
@@ -64,8 +79,7 @@ const call = (method: string, path: string, opts: { token?: string; body?: unkno
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     }),
     env,
-    keys,
-    keys,
+    { googleKeys: keys, appleKeys: keys, play: fakePlay },
   );
 
 test("health", async () => {
@@ -234,4 +248,163 @@ test("sign in with Apple", async () => {
   assert.equal((await call("POST", "/v1/auth/google", { body: { idToken: await sign(appleClaims) } })).status, 401);
   // Wrong app
   assert.equal((await call("POST", "/v1/auth/apple", { body: { idToken: await sign({ ...appleClaims, aud: "com.other.app" }) } })).status, 401);
+});
+
+// ---------------------------------------------------------------- Pro (server-checked)
+import { proAccountTag } from "../src/play.ts";
+
+const sub = (over: Partial<PlaySubscription> = {}): PlaySubscription => ({
+  state: "SUBSCRIPTION_STATE_ACTIVE", productId: "ironcue_pro", expiresAt: Date.now() + 30 * 86_400_000, autoRenew: true,
+  acknowledged: false, obfuscatedAccountId: null, test: true, linkedPurchaseToken: null, ...over,
+});
+
+test("pro: purchase is checked with Google and tied to one account", async () => {
+  const signIn = async (sub_: string) =>
+    (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims(sub_)) } })).json()) as { token: string; user: { id: string } };
+  const a = await signIn("pro-a");
+  const b = await signIn("pro-b");
+
+  assert.deepEqual(await (await call("GET", "/v1/pro", { token: a.token })).json(), { pro: false, expiresAt: null, store: null, autoRenew: false });
+
+  playSubs.set("token-a-1234567890", sub({ obfuscatedAccountId: await proAccountTag(a.user.id) }));
+  let r = await call("POST", "/v1/pro/google", { token: a.token, body: { purchaseToken: "token-a-1234567890" } });
+  assert.equal(r.status, 200);
+  assert.equal(((await r.json()) as { pro: boolean }).pro, true);
+  assert.ok(acked.includes("token-a-1234567890"), "unacknowledged purchase is acknowledged");
+  assert.equal(((await (await call("GET", "/v1/pro", { token: a.token })).json()) as { pro: boolean }).pro, true);
+
+  // Someone else can't claim the same purchase, and a purchase tagged for A can't go to B.
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "token-a-1234567890" } })).status, 403);
+  assert.equal(((await (await call("GET", "/v1/pro", { token: b.token })).json()) as { pro: boolean }).pro, false);
+
+  // Untagged token already linked to A: B still can't take it.
+  playSubs.set("token-untagged-123", sub());
+  assert.equal((await call("POST", "/v1/pro/google", { token: a.token, body: { purchaseToken: "token-untagged-123" } })).status, 200);
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "token-untagged-123" } })).status, 403);
+
+  // Unknown token, wrong product, garbage
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "made-up-token-000" } })).status, 400);
+  playSubs.set("token-other-prod-1", sub({ productId: "something_else" }));
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "token-other-prod-1" } })).status, 400);
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "short" } })).status, 400);
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "has spaces in it ok" } })).status, 400);
+  assert.equal((await call("POST", "/v1/pro/google", { body: { purchaseToken: "token-a-1234567890" } })).status, 401);
+
+  // Google down: 502, nothing changes
+  playDown = true;
+  playSubs.set("token-b-1234567890", sub());
+  assert.equal((await call("POST", "/v1/pro/google", { token: b.token, body: { purchaseToken: "token-b-1234567890" } })).status, 502);
+  playDown = false;
+});
+
+test("pro: expiry, cancel-with-time-left, renewal re-check, refund", async () => {
+  const { token, user } = (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims("pro-c")) } })).json()) as { token: string; user: { id: string } };
+  const t = "token-c-1234567890";
+  playSubs.set(t, sub({ state: "SUBSCRIPTION_STATE_CANCELED", autoRenew: false }));
+  assert.equal(((await (await call("POST", "/v1/pro/google", { token, body: { purchaseToken: t } })).json()) as { pro: boolean }).pro, true, "cancelled but paid time left = still Pro");
+
+  // Lapsed in our records; Google says it renewed: the re-check picks it up.
+  await env.DB.prepare("UPDATE entitlements SET expires_at = ?, auto_renew = 1, checked_at = ? WHERE user_id = ?").bind(Date.now() - 1000, Date.now() - 3_600_000, user.id).run();
+  playSubs.set(t, sub());
+  assert.equal(((await (await call("GET", "/v1/pro", { token })).json()) as { pro: boolean }).pro, true);
+
+  // Refunded / revoked: Google no longer knows the token.
+  await env.DB.prepare("UPDATE entitlements SET checked_at = 0 WHERE user_id = ?").bind(user.id).run();
+  playSubs.delete(t);
+  assert.equal(((await (await call("GET", "/v1/pro", { token })).json()) as { pro: boolean }).pro, false);
+
+  // Expired
+  playSubs.set(t, sub({ state: "SUBSCRIPTION_STATE_EXPIRED", expiresAt: Date.now() - 1000, autoRenew: false }));
+  assert.equal(((await (await call("POST", "/v1/pro/google", { token, body: { purchaseToken: t } })).json()) as { pro: boolean }).pro, false);
+
+  // Deleting the account removes the link (the purchase can then be linked again).
+  assert.equal((await call("DELETE", "/v1/account", { token })).status, 200);
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM entitlements WHERE user_id = ?").bind(user.id).first<{ n: number }>();
+  assert.equal(left?.n, 0);
+});
+
+// ---------------------------------------------------------------- safety nets
+
+test("every private route rejects requests without a valid sign-in", async () => {
+  const uuid = "00000000-0000-4000-8000-000000000000";
+  const routes: Array<[string, string, unknown?]> = [
+    ["GET", "/v1/me"], ["POST", "/v1/auth/signout", {}], ["DELETE", "/v1/account"],
+    ["GET", "/v1/backup/meta"], ["GET", "/v1/backup"],
+    ["GET", "/v1/partners"], ["POST", "/v1/partners/invite", {}], ["POST", "/v1/partners/accept", { code: "ABCDEFGH" }],
+    ["DELETE", `/v1/partners/${uuid}`], ["PUT", `/v1/partners/${uuid}/goal`, { weeklyGoal: 3 }],
+    ["PUT", "/v1/activity", { startedAt: 1_790_000_000_000 }], ["DELETE", "/v1/activity/1790000000000"], ["GET", "/v1/feed"],
+    ["POST", "/v1/live", {}], ["GET", "/v1/live/current"], ["GET", `/v1/live/${uuid}/ws`], ["POST", `/v1/live/${uuid}/end`, {}],
+    ["GET", "/v1/pro"], ["POST", "/v1/pro/google", { purchaseToken: "token-a-1234567890" }],
+  ];
+  for (const [m, p, body] of routes) {
+    for (const token of [undefined, "x".repeat(43), "not a token!"]) {
+      const r = await call(m, p, { token, body });
+      assert.equal(r.status, 401, `${m} ${p} with ${token ? "bad" : "no"} token`);
+    }
+  }
+  assert.equal((await put("x".repeat(43), 0, new Uint8Array([0x1f, 0x8b, ...new Uint8Array(30)]))).status, 401, "PUT /v1/backup");
+});
+
+test("random input never crashes the server", async () => {
+  const { token } = (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims("fuzz")) } })).json()) as { token: string };
+  let seed = 42;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  const pick = <T,>(a: T[]) => a[Math.floor(rnd() * a.length)];
+  const junk = (depth = 0): unknown => {
+    const kinds = depth > 2 ? 5 : 7;
+    switch (Math.floor(rnd() * kinds)) {
+      case 0: return null;
+      case 1: return rnd() * 1e15 - 5e14;
+      case 2: return pick(["", "x".repeat(5000), "ABCD-EFGH", "🔥", "<script>", "'; DROP TABLE users;--", "1790000000000"]);
+      case 3: return rnd() > 0.5;
+      case 4: return Math.floor(rnd() * 100);
+      case 5: return Array.from({ length: Math.floor(rnd() * 5) }, () => junk(depth + 1));
+      default: {
+        const o: Record<string, unknown> = {};
+        for (const k of ["idToken", "code", "weeklyGoal", "startedAt", "plan", "title", "exercises", "records", "purchaseToken", "device", "name", "sets"]) {
+          if (rnd() > 0.5) o[k] = junk(depth + 1);
+        }
+        return o;
+      }
+    }
+  };
+  const posts = ["/v1/auth/google", "/v1/auth/apple", "/v1/partners/accept", "/v1/live", "/v1/pro/google"];
+  for (let i = 0; i < 300; i++) {
+    const path = pick([...posts, "/v1/activity", "/v1/partners/00000000-0000-4000-8000-000000000000/goal"]);
+    const method = path === "/v1/activity" || path.endsWith("/goal") ? "PUT" : "POST";
+    const r = await call(method, path, { token, body: junk() });
+    assert.ok(r.status < 500, `${method} ${path} -> ${r.status}`);
+  }
+  // Not JSON at all
+  const raw = await handle(new Request("https://api.ironcue.app/v1/live", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{not json" }), env, { googleKeys: keys, appleKeys: keys, play: fakePlay });
+  assert.ok(raw.status < 500);
+});
+
+test("rate limits answer 429", async () => {
+  const counts = new Map<string, number>();
+  const limiter = (max: number) => ({ async limit({ key }: { key: string }) { const n = (counts.get(key) ?? 0) + 1; counts.set(key, n); return { success: n <= max }; } });
+  const limited = { ...env, RL_AUTH: limiter(3) };
+  const req = () => handle(new Request("https://api.ironcue.app/v1/auth/google", { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": "1.2.3.4" }, body: "{}" }), limited, { googleKeys: keys, appleKeys: keys, play: fakePlay });
+  for (let i = 0; i < 3; i++) assert.equal((await req()).status, 400);
+  const r = await req();
+  assert.equal(r.status, 429);
+  assert.equal(r.headers.get("retry-after"), "60");
+});
+
+import { cleanup } from "../src/router.ts";
+test("sessions: capped at 20 per account; nightly clean-up removes expired data", async () => {
+  let last = "";
+  for (let i = 0; i < 23; i++) {
+    last = ((await (await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims("many")) } })).json()) as { token: string }).token;
+  }
+  const me = ((await (await call("GET", "/v1/me", { token: last })).json()) as { user: { id: string } }).user.id;
+  const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").bind(me).first<{ n: number }>();
+  assert.equal(n?.n, 20);
+
+  await env.DB.prepare("UPDATE sessions SET expires_at = 1 WHERE user_id = ?").bind(me).run();
+  await env.DB.prepare("INSERT INTO partner_invites (code, user_id, created_at, expires_at) VALUES ('OLDCODE2', ?, 1, 2)").bind(me).run();
+  await cleanup(env);
+  assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").bind(me).first<{ n: number }>())?.n, 0);
+  assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM partner_invites WHERE code = 'OLDCODE2'").first<{ n: number }>())?.n, 0);
+  assert.equal((await call("GET", "/v1/me", { token: last })).status, 401, "expired sign-in no longer works");
 });

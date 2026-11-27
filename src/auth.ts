@@ -57,6 +57,12 @@ export async function createSession(env: Env, userId: string, device: string): P
   await env.DB.prepare("INSERT INTO sessions (token_hash, user_id, created_at, expires_at, device) VALUES (?, ?, ?, ?, ?)")
     .bind(await sha256Hex(token), userId, now, expiresAt, device.slice(0, 60))
     .run();
+  // At most 20 signed-in devices per account: the oldest sign-ins are ended.
+  await env.DB.prepare(
+    "DELETE FROM sessions WHERE user_id = ?1 AND token_hash NOT IN (SELECT token_hash FROM sessions WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 20)",
+  )
+    .bind(userId)
+    .run();
   return { token, expiresAt };
 }
 
@@ -81,6 +87,7 @@ export async function deleteSession(env: Env, tokenHash: string): Promise<void> 
 export async function deleteAccount(env: Env, userId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM backups WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM entitlements WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM live_sessions WHERE host_id = ? OR guest_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM partners WHERE user_a = ? OR user_b = ?").bind(userId, userId),

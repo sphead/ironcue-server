@@ -1,4 +1,7 @@
 import { authenticate, createSession, deleteAccount, deleteSession, upsertUser, type User } from "./auth.ts";
+import { within, type Limiter } from "./limits.ts";
+import { googlePlay, type PlayApi } from "./play.ts";
+import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { acceptInvite, cleanSummary, createInvite, deleteActivity, feed, isPartner, normalizeCode, partnersOf, putActivity, setWeeklyGoal, unlink } from "./partners.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
@@ -8,9 +11,25 @@ export interface Env {
   GOOGLE_CLIENT_ID: string;
   APPLE_BUNDLE_ID: string;
   LIVE: DurableObjectNamespace;
+  PLAY_PACKAGE: string;
+  /** Google service-account JSON key (Worker secret). Pro checks are off until it's set. */
+  PLAY_SERVICE_ACCOUNT?: string;
+  /** Per IP: everything under /v1 (protects the database from floods). */
+  RL_API?: Limiter;
+  /** Per IP: sign-in. */
+  RL_AUTH?: Limiter;
+  /** Per account: invite codes, purchases and uploads. */
+  RL_SENSITIVE?: Limiter;
 }
 
-const VERSION = "0.4.0";
+export interface Deps {
+  googleKeys: KeySource;
+  appleKeys: KeySource;
+  /** undefined = build from env; null = not configured. */
+  play?: PlayApi | null;
+}
+
+const VERSION = "0.5.0";
 const LIVE_HOURS = 6;
 const MAX_BODY = 16 * 1024;
 
@@ -43,9 +62,18 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
 
 const publicUser = (u: User) => ({ id: u.id, name: u.display_name, email: u.email, createdAt: u.created_at });
 
-export async function handle(request: Request, env: Env, keys: KeySource = googleKeys, apple: KeySource = appleKeys): Promise<Response> {
+export async function handle(request: Request, env: Env, deps: Partial<Deps> = {}): Promise<Response> {
+  const keys = deps.googleKeys ?? googleKeys;
+  const apple = deps.appleKeys ?? appleKeys;
+  const play = deps.play !== undefined ? deps.play : googlePlay(env.PLAY_PACKAGE, env.PLAY_SERVICE_ACCOUNT);
   const url = new URL(request.url);
   const route = `${request.method} ${url.pathname}`;
+  const ip = request.headers.get("cf-connecting-ip") ?? "local";
+
+  if (url.pathname.startsWith("/v1/")) {
+    if (!(await within(env.RL_API, ip))) return tooMany();
+    if (url.pathname.startsWith("/v1/auth/") && request.method === "POST" && !(await within(env.RL_AUTH, ip))) return tooMany();
+  }
 
   const live = /^\/v1\/live\/([0-9a-f-]{36})\/(ws|end)$/.exec(url.pathname);
   if (live) return liveRoute(request, env, live[1], live[2] as "ws" | "end");
@@ -141,6 +169,7 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
     case "PUT /v1/backup": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `backup:${auth.user.id}`))) return tooMany();
       const base = Number(request.headers.get("x-backup-base"));
       if (!Number.isInteger(base) || base < 0) return err("bad_request", 400);
       const declared = Number(request.headers.get("content-length") ?? "0");
@@ -165,6 +194,7 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
     case "POST /v1/partners/invite": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `invite:${auth.user.id}`))) return tooMany();
       if ((await partnersOf(env, auth.user.id)).length > 0) return err("already_linked", 409);
       return json(await createInvite(env, auth.user.id));
     }
@@ -172,6 +202,7 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
     case "POST /v1/partners/accept": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `code:${auth.user.id}`))) return tooMany();
       const body = await readJson(request);
       const code = normalizeCode(body?.code);
       if (!code) return err("invalid_code", 400);
@@ -183,6 +214,7 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
     case "PUT /v1/activity": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `activity:${auth.user.id}`))) return tooMany();
       const body = await readJson(request);
       const summary = body && cleanSummary(body);
       if (!summary) return err("bad_request", 400);
@@ -202,6 +234,7 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
     case "POST /v1/live": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `live:${auth.user.id}`))) return tooMany();
       const partner = (await partnersOf(env, auth.user.id))[0];
       if (!partner) return err("no_partner", 409);
       const body = await readJson(request);
@@ -240,6 +273,32 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
       });
     }
 
+    // ---- Pro (checked with the store by the server)
+    case "GET /v1/pro": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json(await proStatus(env, play, auth.user.id));
+    }
+
+    // The app sends its Google Play purchase token after buying or restoring.
+    case "POST /v1/pro/google": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `pro:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const token = body?.purchaseToken;
+      if (typeof token !== "string" || token.length < 10 || token.length > 4096 || !/^[\x21-\x7e]+$/.test(token)) return err("bad_request", 400);
+      if (!play) return err("not_configured", 503);
+      let r;
+      try {
+        r = await linkGooglePurchase(env, play, auth.user.id, token);
+      } catch (e) {
+        console.error("play check failed", e instanceof Error ? e.message : String(e));
+        return err("store_unreachable", 502);
+      }
+      return r.ok ? json(r.status) : err(r.error, r.status);
+    }
+
     // Required by Google Play and the App Store: delete the account and all its data.
     case "DELETE /v1/account": {
       const auth = await authenticate(env, request);
@@ -249,6 +308,19 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
     }
   }
   return err("not_found", 404);
+}
+
+function tooMany(): Response {
+  return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { ...SECURITY_HEADERS, "retry-after": "60" } });
+}
+
+/** Nightly: removes expired sign-ins, invite codes and old live sessions. */
+export async function cleanup(env: Env, now = Date.now()): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
+    env.DB.prepare("DELETE FROM partner_invites WHERE expires_at < ?").bind(now),
+    env.DB.prepare("DELETE FROM live_sessions WHERE created_at < ?").bind(now - 2 * 86_400_000),
+  ]);
 }
 
 async function partnerRoute(request: Request, env: Env, partnerId: string, goal: boolean): Promise<Response> {

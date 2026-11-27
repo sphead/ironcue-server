@@ -9,7 +9,8 @@
     "typecheck": "tsc",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "test:ci": "node --test --experimental-test-coverage --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=90 test/*.test.ts"
   },
   "repository": {
     "type": "git",

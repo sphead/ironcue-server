@@ -29,8 +29,10 @@ jobs:
       - run: npm ci
       - name: Type check
         run: npm run typecheck
-      - name: Tests
-        run: npm test
+      - name: Tests (with minimum coverage)
+        run: npm run test:ci
+      - name: Known vulnerabilities in dependencies
+        run: npm audit --audit-level=high
 
       - name: Check the Cloudflare secrets are set
         if: github.event_name != 'pull_request'
@@ -62,13 +64,31 @@ jobs:
         if: github.event_name != 'pull_request'
         run: npx wrangler deploy
 
+      - name: Google Play service account (for Pro checks)
+        if: github.event_name != 'pull_request'
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" | npx wrangler secret put PLAY_SERVICE_ACCOUNT
+          else
+            echo "::notice::PLAY_SERVICE_ACCOUNT_JSON not set yet: Pro purchases can't be checked by the server."
+          fi
+
       - name: Smoke test
         if: github.event_name != 'pull_request'
         run: |
           for i in $(seq 1 10); do
             code=$(curl -sS -o /tmp/h.json -w '%{http_code}' -A 'ironcue-deploy-check' https://api.ironcue.app/health || echo 000)
             echo "Attempt $i: HTTP $code"; head -c 300 /tmp/h.json 2>/dev/null; echo
-            if [ "$code" = 200 ] && grep -q '"ok":true' /tmp/h.json; then echo "API is live"; exit 0; fi
+            if [ "$code" = 200 ] && grep -q '"ok":true' /tmp/h.json; then
+              # Private routes must refuse requests without a sign-in.
+              for p in /v1/me /v1/pro /v1/feed /v1/backup/meta; do
+                c=$(curl -sS -o /dev/null -w '%{http_code}' -A 'ironcue-deploy-check' "https://api.ironcue.app$p")
+                [ "$c" = 401 ] || { echo "::error::$p answered $c without a sign-in"; exit 1; }
+              done
+              echo "API is live"; exit 0
+            fi
             sleep 15
           done
           echo "::warning::Deployed, but the health check did not pass from GitHub (see the HTTP codes above)."

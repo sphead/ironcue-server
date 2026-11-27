@@ -13,6 +13,8 @@ routes = [
 # Google "Web application" OAuth client ID (public). Android and iOS ask Google for ID tokens for this audience.
 # iPhone app bundle ID: the audience of Sign in with Apple tokens.
 APPLE_BUNDLE_ID = "com.ironcue.app"
+# Android package, for Google Play subscription checks.
+PLAY_PACKAGE = "com.ironcue.app"
 GOOGLE_CLIENT_ID = "355480282137-t2fosd6n757tgnj9kbjaiiq55791a96k.apps.googleusercontent.com"
 
 [[d1_databases]]
@@ -33,3 +35,29 @@ class_name = "LiveSession"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["LiveSession"]
+
+# Nightly clean-up of expired sign-ins, invite codes and old live sessions (07:23 UTC).
+[triggers]
+crons = ["23 7 * * *"]
+
+# Request limits (per minute, per Cloudflare location).
+[[ratelimits]]
+name = "RL_API"
+namespace_id = "1101"
+  [ratelimits.simple]
+  limit = 300
+  period = 60
+
+[[ratelimits]]
+name = "RL_AUTH"
+namespace_id = "1102"
+  [ratelimits.simple]
+  limit = 20
+  period = 60
+
+[[ratelimits]]
+name = "RL_SENSITIVE"
+namespace_id = "1103"
+  [ratelimits.simple]
+  limit = 20
+  period = 60
