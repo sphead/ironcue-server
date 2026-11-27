@@ -65,10 +65,10 @@ jobs:
       - name: Smoke test
         if: github.event_name != 'pull_request'
         run: |
-          for i in $(seq 1 20); do
-            if curl -fsS https://api.ironcue.app/health | tee /tmp/h.json | grep -q '"ok":true'; then
-              echo; echo "API is live"; exit 0
-            fi
-            echo "Waiting for api.ironcue.app ($i)"; sleep 15
+          for i in $(seq 1 10); do
+            code=$(curl -sS -o /tmp/h.json -w '%{http_code}' -A 'ironcue-deploy-check' https://api.ironcue.app/health || echo 000)
+            echo "Attempt $i: HTTP $code"; head -c 300 /tmp/h.json 2>/dev/null; echo
+            if [ "$code" = 200 ] && grep -q '"ok":true' /tmp/h.json; then echo "API is live"; exit 0; fi
+            sleep 15
           done
-          echo "::warning::Deployed, but api.ironcue.app did not answer yet (a new domain's certificate can take a few minutes)."
+          echo "::warning::Deployed, but the health check did not pass from GitHub (see the HTTP codes above)."
