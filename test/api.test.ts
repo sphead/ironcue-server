@@ -39,6 +39,19 @@ const now = () => Math.floor(Date.now() / 1000);
 const claims = (sub: string) => ({
   iss: "accounts.google.com", aud: env.GOOGLE_CLIENT_ID, sub, email: `${sub}@example.com`, email_verified: true, name: "Tester", iat: now(), exp: now() + 600,
 });
+import { gzipSync } from "node:zlib";
+
+const put = (token: string, base: number, bytes: Uint8Array) =>
+  handle(
+    new Request("https://api.ironcue.app/v1/backup", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/gzip", "x-backup-base": String(base), "x-platform": "android", "x-device": "Pixel" },
+      body: bytes,
+    }),
+    env,
+    keys,
+  );
+
 const call = (method: string, path: string, opts: { token?: string; body?: unknown } = {}) =>
   handle(
     new Request(`https://api.ironcue.app${path}`, {
@@ -95,4 +108,46 @@ test("rejects bad input", async () => {
   assert.equal((await call("GET", "/v1/me", { token: "x".repeat(43) })).status, 401);
   assert.equal((await call("DELETE", "/v1/account")).status, 401);
   assert.equal((await call("GET", "/admin")).status, 404);
+});
+
+test("backup: upload, conflict, download, delete with account", async () => {
+  const { token } = (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims("b1")) } })).json()) as { token: string };
+  assert.deepEqual(await (await call("GET", "/v1/backup/meta", { token })).json(), { backup: null });
+  assert.equal((await call("GET", "/v1/backup", { token })).status, 404);
+
+  const v1 = gzipSync(JSON.stringify({ format: "ironcue-backup", version: 1, workouts: [1] }));
+  let r = await put(token, 0, v1);
+  assert.equal(r.status, 200);
+  assert.equal(((await r.json()) as { version: number }).version, 1);
+
+  // A second phone that still thinks there's no backup must not overwrite it.
+  r = await put(token, 0, gzipSync("{}"));
+  assert.equal(r.status, 409);
+  assert.equal(((await r.json()) as { version: number }).version, 1);
+
+  const v2 = gzipSync(JSON.stringify({ format: "ironcue-backup", version: 1, workouts: [1, 2] }));
+  assert.equal((await put(token, 1, v2)).status, 200);
+  assert.equal((await put(token, 1, v2)).status, 409, "stale base version is rejected");
+
+  const meta = ((await (await call("GET", "/v1/backup/meta", { token })).json()) as { backup: { version: number; size: number; platform: string } }).backup;
+  assert.equal(meta.version, 2);
+  assert.equal(meta.size, v2.byteLength);
+  assert.equal(meta.platform, "android");
+
+  const dl = await call("GET", "/v1/backup", { token });
+  assert.equal(dl.headers.get("x-backup-version"), "2");
+  assert.deepEqual(new Uint8Array(await dl.arrayBuffer()), new Uint8Array(v2));
+
+  // Not gzip, too big, bad base, no auth
+  assert.equal((await put(token, 2, new TextEncoder().encode("not gzip at all, plain text"))).status, 400);
+  assert.equal((await put(token, 2, new Uint8Array(1_600_000).fill(0x1f))).status, 413);
+  assert.equal((await put("x".repeat(43), 2, v2)).status, 401);
+
+  // Someone else can't see it
+  const other = (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims("b2")) } })).json()) as { token: string };
+  assert.equal((await call("GET", "/v1/backup", { token: other.token })).status, 404);
+
+  assert.equal((await call("DELETE", "/v1/account", { token })).status, 200);
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM backups").first<{ n: number }>();
+  assert.equal(left?.n, 0, "backup deleted with the account");
 });

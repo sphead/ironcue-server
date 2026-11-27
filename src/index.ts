@@ -1,4 +1,5 @@
 import { authenticate, createSession, deleteAccount, deleteSession, upsertUser, type User } from "./auth.ts";
+import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { googleKeys, TokenError, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
@@ -6,7 +7,7 @@ export interface Env {
   GOOGLE_CLIENT_ID: string;
 }
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const MAX_BODY = 16 * 1024;
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -78,6 +79,42 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
       if (!auth) return err("unauthorized", 401);
       await deleteSession(env, auth.tokenHash);
       return json({ ok: true });
+    }
+
+    // Backup: metadata only (cheap check for "is there something newer?").
+    case "GET /v1/backup/meta": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const meta = await backupMeta(env, auth.user.id);
+      return json({ backup: meta });
+    }
+
+    case "GET /v1/backup": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const b = await backupData(env, auth.user.id);
+      if (!b) return err("no_backup", 404);
+      return new Response(b.data, {
+        headers: { ...SECURITY_HEADERS, "content-type": "application/gzip", "x-backup-version": String(b.version) },
+      });
+    }
+
+    // Upload: body is the gzip backup; header "x-backup-base" = the version it replaces (0 for the first).
+    case "PUT /v1/backup": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const base = Number(request.headers.get("x-backup-base"));
+      if (!Number.isInteger(base) || base < 0) return err("bad_request", 400);
+      const declared = Number(request.headers.get("content-length") ?? "0");
+      if (declared > MAX_BACKUP_BYTES) return err("too_large", 413);
+      const data = await request.arrayBuffer();
+      if (data.byteLength > MAX_BACKUP_BYTES) return err("too_large", 413);
+      const head = new Uint8Array(data, 0, Math.min(2, data.byteLength));
+      if (data.byteLength < 20 || head[0] !== 0x1f || head[1] !== 0x8b) return err("bad_request", 400);
+      const platform = (request.headers.get("x-platform") ?? "").slice(0, 10);
+      const device = (request.headers.get("x-device") ?? "").slice(0, 60);
+      const r = await putBackup(env, auth.user.id, base, data, platform, device);
+      return r.ok ? json({ version: r.version }) : json({ error: "conflict", version: r.current }, 409);
     }
 
     // Required by Google Play and the App Store: delete the account and all its data.

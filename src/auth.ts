@@ -80,6 +80,7 @@ export async function deleteSession(env: Env, tokenHash: string): Promise<void> 
 /** Permanently deletes the account and everything linked to it. */
 export async function deleteAccount(env: Env, userId: string): Promise<void> {
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM backups WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM identities WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
