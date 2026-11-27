@@ -3,7 +3,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { getPlatformProxy } from "wrangler";
-import { handle, type Env } from "../src/index.ts";
+import { handle, type Env } from "../src/router.ts";
 import type { Jwk } from "../src/google.ts";
 
 let proxy: Awaited<ReturnType<typeof getPlatformProxy<Env>>>;
@@ -150,4 +150,69 @@ test("backup: upload, conflict, download, delete with account", async () => {
   assert.equal((await call("DELETE", "/v1/account", { token })).status, 200);
   const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM backups").first<{ n: number }>();
   assert.equal(left?.n, 0, "backup deleted with the account");
+});
+
+test("partners: invite, accept, feed, goal, unlink", async () => {
+  const signIn = async (sub: string, name: string) =>
+    (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign({ ...claims(sub), name }) } })).json()) as { token: string; user: { id: string } };
+  const a = await signIn("pa", "Seemant");
+  const b = await signIn("pb", "Priya");
+  const c = await signIn("pc", "Third");
+
+  // Activity isn't stored without a partner.
+  const summary = { startedAt: 1_790_000_000_000, finishedAt: 1_790_003_600_000, title: "Push", sets: 12, volumeKg: 4200, minutes: 55,
+    exercises: [{ name: "Bench press", sets: 4, best: "80×5", extra: "dropped" }], records: ["Bench press: new best 80 kg"], secret: "x" };
+  let r = await call("PUT", "/v1/activity", { token: a.token, body: summary });
+  assert.equal(((await r.json()) as { stored: boolean }).stored, false);
+
+  const inv = (await (await call("POST", "/v1/partners/invite", { token: a.token })).json()) as { code: string };
+  assert.match(inv.code, /^[A-HJ-NP-Z2-9]{8}$/);
+  assert.equal((await call("POST", "/v1/partners/accept", { token: a.token, body: { code: inv.code } })).status, 400, "own code");
+  assert.equal((await call("POST", "/v1/partners/accept", { token: b.token, body: { code: "ZZZZZZZZ" } })).status, 400);
+  r = await call("POST", "/v1/partners/accept", { token: b.token, body: { code: inv.code.toLowerCase().slice(0, 4) + "-" + inv.code.slice(4).toLowerCase() } });
+  assert.equal(r.status, 200);
+  assert.equal(((await r.json()) as { partner: { name: string } }).partner.name, "Seemant");
+  assert.equal((await call("POST", "/v1/partners/accept", { token: c.token, body: { code: inv.code } })).status, 400, "code is single-use");
+
+  // A third person can't link to someone who already has a partner.
+  const invC = (await (await call("POST", "/v1/partners/invite", { token: c.token })).json()) as { code: string };
+  assert.equal((await call("POST", "/v1/partners/accept", { token: a.token, body: { code: invC.code } })).status, 409);
+
+  const pa = ((await (await call("GET", "/v1/partners", { token: a.token })).json()) as { partners: { id: string; name: string; weeklyGoal: number }[] }).partners;
+  assert.deepEqual(pa.map((p) => p.name), ["Priya"]);
+  assert.equal(pa[0].weeklyGoal, 6);
+
+  // Feed: summaries cleaned; partners see each other, outsiders see nothing.
+  assert.equal((await call("PUT", "/v1/activity", { token: a.token, body: summary })).status, 200);
+  const feedB = ((await (await call("GET", "/v1/feed", { token: b.token })).json()) as { items: Record<string, unknown>[] }).items;
+  assert.equal(feedB.length, 1);
+  assert.equal(feedB[0].userId, a.user.id);
+  assert.equal(feedB[0].secret, undefined);
+  assert.deepEqual(feedB[0].exercises, [{ name: "Bench press", sets: 4, best: "80×5" }]);
+  assert.equal(((await (await call("GET", "/v1/feed", { token: c.token })).json()) as { items: unknown[] }).items.length, 0);
+
+  // Couple goal
+  assert.equal((await call("PUT", `/v1/partners/${b.user.id}/goal`, { token: a.token, body: { weeklyGoal: 8 } })).status, 200);
+  assert.equal((await call("PUT", `/v1/partners/${c.user.id}/goal`, { token: a.token, body: { weeklyGoal: 8 } })).status, 404);
+  assert.equal((await call("PUT", `/v1/partners/${b.user.id}/goal`, { token: a.token, body: { weeklyGoal: 99 } })).status, 400);
+  const pb = ((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: { weeklyGoal: number }[] }).partners;
+  assert.equal(pb[0].weeklyGoal, 8);
+
+  // Live session: host creates, guest sees it as current, outsider can't connect.
+  r = await call("POST", "/v1/live", { token: a.token, body: { title: "Legs", plan: [{ exercise: "Squat", sets: 4 }, { exercise: 5 }] } });
+  const session = ((await r.json()) as { session: { id: string; plan: unknown[] } }).session;
+  assert.equal(session.plan.length, 1);
+  const cur = ((await (await call("GET", "/v1/live/current", { token: b.token })).json()) as { session: { id: string; hostName: string } }).session;
+  assert.equal(cur.id, session.id);
+  assert.equal(cur.hostName, "Seemant");
+  assert.equal((await call("GET", `/v1/live/${session.id}/ws`, { token: c.token })).status, 404);
+  assert.equal((await call("GET", `/v1/live/${session.id}/ws`, { token: b.token })).status, 426, "needs a websocket upgrade");
+  assert.equal((await call("POST", "/v1/live", { token: c.token, body: {} })).status, 409, "no partner");
+
+  // Delete activity, unlink, partner's data disappears from my feed
+  assert.equal((await call("DELETE", "/v1/activity/1790000000000", { token: a.token })).status, 200);
+  assert.equal(((await (await call("GET", "/v1/feed", { token: b.token })).json()) as { items: unknown[] }).items.length, 0);
+  assert.equal((await call("DELETE", `/v1/partners/${b.user.id}`, { token: a.token })).status, 200);
+  assert.equal(((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: unknown[] }).partners.length, 0);
+  assert.equal(((await (await call("GET", "/v1/live/current", { token: b.token })).json()) as { session: unknown }).session, null, "unlinking ends live sessions");
 });

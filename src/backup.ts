@@ -1,4 +1,4 @@
-import type { Env } from "./index.ts";
+import type { Env } from "./router.ts";
 
 /** Largest compressed backup we accept (D1 rows are capped at 2 MB). Years of heavy training is ~100 KB. */
 export const MAX_BACKUP_BYTES = 1_500_000;

@@ -22,3 +22,12 @@ migrations_dir = "migrations"
 
 [observability]
 enabled = true
+
+# Live "train together" sessions (WebSocket hibernation).
+[[durable_objects.bindings]]
+name = "LIVE"
+class_name = "LiveSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LiveSession"]

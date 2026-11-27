@@ -1,0 +1,271 @@
+import { authenticate, createSession, deleteAccount, deleteSession, upsertUser, type User } from "./auth.ts";
+import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
+import { acceptInvite, cleanSummary, createInvite, deleteActivity, feed, isPartner, normalizeCode, partnersOf, putActivity, setWeeklyGoal, unlink } from "./partners.ts";
+import { googleKeys, TokenError, verifyGoogleIdToken, type KeySource } from "./google.ts";
+
+export interface Env {
+  DB: D1Database;
+  GOOGLE_CLIENT_ID: string;
+  LIVE: DurableObjectNamespace;
+}
+
+const VERSION = "0.4.0";
+const LIVE_HOURS = 6;
+const MAX_BODY = 16 * 1024;
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+};
+
+export function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: SECURITY_HEADERS });
+}
+
+const err = (code: string, status: number) => json({ error: code }, status);
+
+async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+  if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) return null;
+  const text = await request.text();
+  if (text.length > MAX_BODY) return null;
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+const publicUser = (u: User) => ({ id: u.id, name: u.display_name, email: u.email, createdAt: u.created_at });
+
+export async function handle(request: Request, env: Env, keys: KeySource = googleKeys): Promise<Response> {
+  const url = new URL(request.url);
+  const route = `${request.method} ${url.pathname}`;
+
+  const live = /^\/v1\/live\/([0-9a-f-]{36})\/(ws|end)$/.exec(url.pathname);
+  if (live) return liveRoute(request, env, live[1], live[2] as "ws" | "end");
+  const partnerPath = /^\/v1\/partners\/([0-9a-f-]{36})(\/goal)?$/.exec(url.pathname);
+  if (partnerPath) return partnerRoute(request, env, partnerPath[1], !!partnerPath[2]);
+  const activityPath = /^\/v1\/activity\/(\d{13})$/.exec(url.pathname);
+  if (activityPath && request.method === "DELETE") {
+    const auth = await authenticate(env, request);
+    if (!auth) return err("unauthorized", 401);
+    await deleteActivity(env, auth.user.id, activityPath[1]);
+    return json({ ok: true });
+  }
+
+  switch (route) {
+    case "GET /":
+      return json({ service: "ironcue-api", version: VERSION });
+
+    case "GET /health": {
+      const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'users'").first<{ n: number }>();
+      return json({ ok: row?.n === 1, service: "ironcue-api", version: VERSION });
+    }
+
+    // Sign in (or create an account) with a Google ID token from the app.
+    case "POST /v1/auth/google": {
+      const body = await readJson(request);
+      if (!body || typeof body.idToken !== "string") return err("bad_request", 400);
+      let id;
+      try {
+        id = await verifyGoogleIdToken(body.idToken, env.GOOGLE_CLIENT_ID, keys);
+      } catch (e) {
+        if (e instanceof TokenError) return err("invalid_token", 401);
+        throw e;
+      }
+      const device = typeof body.device === "string" ? body.device : "";
+      const { user, created } = await upsertUser(env, "google", id.sub, id.email, id.name);
+      const session = await createSession(env, user.id, device);
+      return json({ token: session.token, expiresAt: session.expiresAt, created, user: publicUser(user) });
+    }
+
+    case "GET /v1/me": {
+      const auth = await authenticate(env, request);
+      return auth ? json({ user: publicUser(auth.user) }) : err("unauthorized", 401);
+    }
+
+    case "POST /v1/auth/signout": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      await deleteSession(env, auth.tokenHash);
+      return json({ ok: true });
+    }
+
+    // Backup: metadata only (cheap check for "is there something newer?").
+    case "GET /v1/backup/meta": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const meta = await backupMeta(env, auth.user.id);
+      return json({ backup: meta });
+    }
+
+    case "GET /v1/backup": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const b = await backupData(env, auth.user.id);
+      if (!b) return err("no_backup", 404);
+      return new Response(b.data, {
+        headers: { ...SECURITY_HEADERS, "content-type": "application/gzip", "x-backup-version": String(b.version) },
+      });
+    }
+
+    // Upload: body is the gzip backup; header "x-backup-base" = the version it replaces (0 for the first).
+    case "PUT /v1/backup": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const base = Number(request.headers.get("x-backup-base"));
+      if (!Number.isInteger(base) || base < 0) return err("bad_request", 400);
+      const declared = Number(request.headers.get("content-length") ?? "0");
+      if (declared > MAX_BACKUP_BYTES) return err("too_large", 413);
+      const data = await request.arrayBuffer();
+      if (data.byteLength > MAX_BACKUP_BYTES) return err("too_large", 413);
+      const head = new Uint8Array(data, 0, Math.min(2, data.byteLength));
+      if (data.byteLength < 20 || head[0] !== 0x1f || head[1] !== 0x8b) return err("bad_request", 400);
+      const platform = (request.headers.get("x-platform") ?? "").slice(0, 10);
+      const device = (request.headers.get("x-device") ?? "").slice(0, 60);
+      const r = await putBackup(env, auth.user.id, base, data, platform, device);
+      return r.ok ? json({ version: r.version }) : json({ error: "conflict", version: r.current }, 409);
+    }
+
+    // ---- partner mode
+    case "GET /v1/partners": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json({ partners: await partnersOf(env, auth.user.id) });
+    }
+
+    case "POST /v1/partners/invite": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if ((await partnersOf(env, auth.user.id)).length > 0) return err("already_linked", 409);
+      return json(await createInvite(env, auth.user.id));
+    }
+
+    case "POST /v1/partners/accept": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const code = normalizeCode(body?.code);
+      if (!code) return err("invalid_code", 400);
+      const r = await acceptInvite(env, auth.user.id, code);
+      return r.ok ? json({ partner: r.partner }) : err(r.error, r.error === "already_linked" ? 409 : 400);
+    }
+
+    // Finished-workout summaries shared with partners.
+    case "PUT /v1/activity": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const summary = body && cleanSummary(body);
+      if (!summary) return err("bad_request", 400);
+      // Only kept while you have a partner: nothing to show otherwise.
+      if ((await partnersOf(env, auth.user.id)).length === 0) return json({ ok: true, stored: false });
+      await putActivity(env, auth.user.id, summary);
+      return json({ ok: true, stored: true });
+    }
+
+    case "GET /v1/feed": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json({ items: await feed(env, auth.user.id) });
+    }
+
+    // ---- train together (live)
+    case "POST /v1/live": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const partner = (await partnersOf(env, auth.user.id))[0];
+      if (!partner) return err("no_partner", 409);
+      const body = await readJson(request);
+      const plan = Array.isArray(body?.plan) ? body!.plan.slice(0, 20) : [];
+      const cleanPlan = plan
+        .filter((p): p is Record<string, unknown> => !!p && typeof p === "object" && typeof p.exercise === "string")
+        .map((p) => ({ exercise: (p.exercise as string).slice(0, 60), sets: typeof p.sets === "number" ? Math.min(20, Math.max(1, Math.round(p.sets))) : 3 }));
+      const title = typeof body?.title === "string" ? body.title.slice(0, 80) : "";
+      const id = crypto.randomUUID();
+      const now = Date.now();
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE live_sessions SET ended_at = ? WHERE ended_at IS NULL AND (host_id IN (?, ?) OR guest_id IN (?, ?))",
+        ).bind(now, auth.user.id, partner.id, auth.user.id, partner.id),
+        env.DB.prepare("INSERT INTO live_sessions (id, host_id, guest_id, title, plan, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .bind(id, auth.user.id, partner.id, title, JSON.stringify(cleanPlan), now),
+      ]);
+      return json({ session: { id, hostId: auth.user.id, hostName: auth.user.display_name, title, plan: cleanPlan, createdAt: now } });
+    }
+
+    case "GET /v1/live/current": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const row = await env.DB.prepare(
+        `SELECT l.id, l.host_id, u.display_name AS host_name, l.title, l.plan, l.created_at
+           FROM live_sessions l JOIN users u ON u.id = l.host_id
+          WHERE (l.host_id = ?1 OR l.guest_id = ?1) AND l.ended_at IS NULL AND l.created_at > ?2
+          ORDER BY l.created_at DESC LIMIT 1`,
+      )
+        .bind(auth.user.id, Date.now() - LIVE_HOURS * 3_600_000)
+        .first<{ id: string; host_id: string; host_name: string; title: string; plan: string; created_at: number }>();
+      return json({
+        session: row
+          ? { id: row.id, hostId: row.host_id, hostName: row.host_name, title: row.title, plan: JSON.parse(row.plan), createdAt: row.created_at }
+          : null,
+      });
+    }
+
+    // Required by Google Play and the App Store: delete the account and all its data.
+    case "DELETE /v1/account": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      await deleteAccount(env, auth.user.id);
+      return json({ ok: true, deleted: true });
+    }
+  }
+  return err("not_found", 404);
+}
+
+async function partnerRoute(request: Request, env: Env, partnerId: string, goal: boolean): Promise<Response> {
+  const auth = await authenticate(env, request);
+  if (!auth) return err("unauthorized", 401);
+  if (!goal && request.method === "DELETE") {
+    return (await unlink(env, auth.user.id, partnerId)) ? json({ ok: true }) : err("not_found", 404);
+  }
+  if (goal && request.method === "PUT") {
+    const body = await readJson(request);
+    const g = body?.weeklyGoal;
+    if (typeof g !== "number" || !Number.isInteger(g) || g < 1 || g > 28) return err("bad_request", 400);
+    return (await setWeeklyGoal(env, auth.user.id, partnerId, g)) ? json({ ok: true, weeklyGoal: g }) : err("not_found", 404);
+  }
+  return err("not_found", 404);
+}
+
+async function liveRoute(request: Request, env: Env, id: string, action: "ws" | "end"): Promise<Response> {
+  const auth = await authenticate(env, request);
+  if (!auth) return err("unauthorized", 401);
+  const row = await env.DB.prepare(
+    "SELECT host_id, guest_id, ended_at, created_at FROM live_sessions WHERE id = ? AND (host_id = ?2 OR guest_id = ?2)",
+  )
+    .bind(id, auth.user.id)
+    .first<{ host_id: string; guest_id: string; ended_at: number | null; created_at: number }>();
+  if (!row) return err("not_found", 404);
+  const otherId = row.host_id === auth.user.id ? row.guest_id : row.host_id;
+  if (action === "end") {
+    if (request.method !== "POST") return err("not_found", 404);
+    await env.DB.prepare("UPDATE live_sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(Date.now(), id).run();
+    return json({ ok: true });
+  }
+  if (request.method !== "GET") return err("not_found", 404);
+  if (row.ended_at || row.created_at < Date.now() - LIVE_HOURS * 3_600_000) return err("ended", 410);
+  if (!(await isPartner(env, auth.user.id, otherId))) return err("not_found", 404);
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return err("expected_websocket", 426);
+  const headers = new Headers(request.headers);
+  headers.delete("authorization");
+  headers.set("x-user-id", auth.user.id);
+  headers.set("x-user-name", auth.user.display_name);
+  const stub = env.LIVE.get(env.LIVE.idFromName(id));
+  return stub.fetch(new Request(request.url, { method: "GET", headers }));
+}

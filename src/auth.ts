@@ -1,4 +1,4 @@
-import type { Env } from "./index.ts";
+import type { Env } from "./router.ts";
 
 const SESSION_DAYS = 180;
 
@@ -81,6 +81,10 @@ export async function deleteSession(env: Env, tokenHash: string): Promise<void> 
 export async function deleteAccount(env: Env, userId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM backups WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM live_sessions WHERE host_id = ? OR guest_id = ?").bind(userId, userId),
+    env.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM partners WHERE user_a = ? OR user_b = ?").bind(userId, userId),
+    env.DB.prepare("DELETE FROM partner_invites WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM identities WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
