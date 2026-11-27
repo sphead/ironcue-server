@@ -214,7 +214,10 @@ test("partners: invite, accept, feed, goal, unlink", async () => {
   // Delete activity, unlink, partner's data disappears from my feed
   assert.equal((await call("DELETE", "/v1/activity/1790000000000", { token: a.token })).status, 200);
   assert.equal(((await (await call("GET", "/v1/feed", { token: b.token })).json()) as { items: unknown[] }).items.length, 0);
+  assert.equal((await call("PUT", "/v1/activity", { token: b.token, body: { ...summary, startedAt: 1_790_100_000_000 } })).status, 200);
   assert.equal((await call("DELETE", `/v1/partners/${b.user.id}`, { token: a.token })).status, 200);
+  const leftover = await env.DB.prepare("SELECT COUNT(*) AS n FROM activity WHERE user_id IN (?, ?)").bind(a.user.id, b.user.id).first<{ n: number }>();
+  assert.equal(leftover?.n, 0, "unlinking removes shared summaries");
   assert.equal(((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: unknown[] }).partners.length, 0);
   assert.equal(((await (await call("GET", "/v1/live/current", { token: b.token })).json()) as { session: unknown }).session, null, "unlinking ends live sessions");
 });

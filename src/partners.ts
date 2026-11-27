@@ -73,6 +73,8 @@ export async function acceptInvite(env: Env, userId: string, code: string): Prom
 export async function unlink(env: Env, userId: string, partnerId: string): Promise<boolean> {
   const [a, b] = pair(userId, partnerId);
   const r = await env.DB.prepare("DELETE FROM partners WHERE user_a = ? AND user_b = ?").bind(a, b).run();
+  // Shared summaries only exist for the partner to see: remove both people's.
+  await env.DB.prepare("DELETE FROM activity WHERE user_id IN (?, ?)").bind(a, b).run();
   await env.DB.prepare("UPDATE live_sessions SET ended_at = ? WHERE ended_at IS NULL AND ((host_id = ? AND guest_id = ?) OR (host_id = ? AND guest_id = ?))")
     .bind(Date.now(), userId, partnerId, partnerId, userId)
     .run();

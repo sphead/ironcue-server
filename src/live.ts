@@ -3,6 +3,8 @@ import { cleanEvent } from "./liveEvents.ts";
 import type { Env } from "./router.ts";
 
 const MAX_EVENTS = 3000;
+/** Everything in a session is deleted this long after it starts. */
+const KEEP_MS = 12 * 3_600_000;
 
 /**
  * One live "train together" session. Both partners hold a WebSocket; each logged set is stored and
@@ -21,6 +23,8 @@ export class LiveSession extends DurableObject<Env> {
     const userId = request.headers.get("x-user-id");
     const name = request.headers.get("x-user-name") ?? "";
     if (!userId) return new Response("forbidden", { status: 403 });
+
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + KEEP_MS);
 
     // One connection per person: a reconnect replaces the old socket.
     for (const old of this.ctx.getWebSockets(userId)) old.close(4000, "replaced");
@@ -60,6 +64,18 @@ export class LiveSession extends DurableObject<Env> {
       /* already closed */
     }
     this.broadcast({ type: "presence", online: this.online() });
+  }
+
+  /** Session over: disconnect everyone and erase what was stored. */
+  async alarm(): Promise<void> {
+    for (const w of this.ctx.getWebSockets()) {
+      try {
+        w.close(4001, "ended");
+      } catch {
+        /* already closed */
+      }
+    }
+    await this.ctx.storage.deleteAll();
   }
 
   private online(): string[] {
