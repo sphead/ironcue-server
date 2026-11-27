@@ -42,6 +42,22 @@ export async function verifyGoogleIdToken(
   keys: KeySource,
   nowS: number = Math.floor(Date.now() / 1000),
 ): Promise<GoogleIdentity> {
+  return verifyIdToken(token, audience, keys, ISSUERS, nowS);
+}
+
+const APPLE_ISSUERS = new Set(["https://appleid.apple.com"]);
+
+/** Sign in with Apple identity token (from the iPhone app). Apple doesn't put the name in the token. */
+export async function verifyAppleIdToken(
+  token: string,
+  audience: string,
+  keys: KeySource,
+  nowS: number = Math.floor(Date.now() / 1000),
+): Promise<GoogleIdentity> {
+  return verifyIdToken(token, audience, keys, APPLE_ISSUERS, nowS);
+}
+
+async function verifyIdToken(token: string, audience: string, keys: KeySource, issuers: Set<string>, nowS: number): Promise<GoogleIdentity> {
   if (typeof token !== "string" || token.length > 4096) throw new TokenError("bad token");
   const parts = token.split(".");
   if (parts.length !== 3) throw new TokenError("bad token");
@@ -67,14 +83,16 @@ export async function verifyGoogleIdToken(
   if (!ok) throw new TokenError("bad signature");
 
   const c = decodeJson(p);
-  if (typeof c.iss !== "string" || !ISSUERS.has(c.iss)) throw new TokenError("bad issuer");
+  if (typeof c.iss !== "string" || !issuers.has(c.iss)) throw new TokenError("bad issuer");
   const aud = c.aud;
   if (!(aud === audience || (Array.isArray(aud) && aud.includes(audience)))) throw new TokenError("bad audience");
   if (typeof c.exp !== "number" || c.exp + SLACK_S < nowS) throw new TokenError("expired");
   if (typeof c.iat !== "number" || c.iat - SLACK_S > nowS) throw new TokenError("issued in the future");
   if (typeof c.sub !== "string" || c.sub.length === 0 || c.sub.length > 255) throw new TokenError("bad subject");
 
-  const email = typeof c.email === "string" && c.email_verified === true ? c.email.slice(0, 320) : null;
+  // Google sends email_verified as a boolean, Apple as the string "true".
+  const verified = c.email_verified === true || c.email_verified === "true";
+  const email = typeof c.email === "string" && verified ? c.email.slice(0, 320) : null;
   const name = typeof c.name === "string" ? c.name.slice(0, 80) : "";
   return { sub: c.sub, email, name };
 }
@@ -92,4 +110,16 @@ export const googleKeys: KeySource = async (kid) => {
     cache = { keys: body.keys, until: now + Math.min(maxAge, 86400) * 1000 };
   }
   return cache.keys.find((k) => k.kid === kid);
+};
+
+let appleCache: { keys: Jwk[]; until: number } | null = null;
+
+export const appleKeys: KeySource = async (kid) => {
+  const now = Date.now();
+  if (!appleCache || appleCache.until < now || !appleCache.keys.some((k) => k.kid === kid)) {
+    const res = await fetch("https://appleid.apple.com/auth/keys");
+    if (!res.ok) throw new Error(`apple keys ${res.status}`);
+    appleCache = { keys: ((await res.json()) as { keys: Jwk[] }).keys, until: now + 3_600_000 };
+  }
+  return appleCache.keys.find((k) => k.kid === kid);
 };

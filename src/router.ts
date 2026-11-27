@@ -1,11 +1,12 @@
 import { authenticate, createSession, deleteAccount, deleteSession, upsertUser, type User } from "./auth.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { acceptInvite, cleanSummary, createInvite, deleteActivity, feed, isPartner, normalizeCode, partnersOf, putActivity, setWeeklyGoal, unlink } from "./partners.ts";
-import { googleKeys, TokenError, verifyGoogleIdToken, type KeySource } from "./google.ts";
+import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
   DB: D1Database;
   GOOGLE_CLIENT_ID: string;
+  APPLE_BUNDLE_ID: string;
   LIVE: DurableObjectNamespace;
 }
 
@@ -42,7 +43,7 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
 
 const publicUser = (u: User) => ({ id: u.id, name: u.display_name, email: u.email, createdAt: u.created_at });
 
-export async function handle(request: Request, env: Env, keys: KeySource = googleKeys): Promise<Response> {
+export async function handle(request: Request, env: Env, keys: KeySource = googleKeys, apple: KeySource = appleKeys): Promise<Response> {
   const url = new URL(request.url);
   const route = `${request.method} ${url.pathname}`;
 
@@ -80,6 +81,28 @@ export async function handle(request: Request, env: Env, keys: KeySource = googl
       }
       const device = typeof body.device === "string" ? body.device : "";
       const { user, created } = await upsertUser(env, "google", id.sub, id.email, id.name);
+      const session = await createSession(env, user.id, device);
+      return json({ token: session.token, expiresAt: session.expiresAt, created, user: publicUser(user) });
+    }
+
+    // Sign in with Apple (iPhone). The name is sent by the app (Apple only shares it on the first sign-in).
+    case "POST /v1/auth/apple": {
+      const body = await readJson(request);
+      if (!body || typeof body.idToken !== "string") return err("bad_request", 400);
+      let id;
+      try {
+        id = await verifyAppleIdToken(body.idToken, env.APPLE_BUNDLE_ID, apple);
+      } catch (e) {
+        if (e instanceof TokenError) return err("invalid_token", 401);
+        throw e;
+      }
+      const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+      const device = typeof body.device === "string" ? body.device : "";
+      const { user, created } = await upsertUser(env, "apple", id.sub, id.email, name);
+      if (!created && name && !user.display_name) {
+        await env.DB.prepare("UPDATE users SET display_name = ? WHERE id = ?").bind(name, user.id).run();
+        user.display_name = name;
+      }
       const session = await createSession(env, user.id, device);
       return json({ token: session.token, expiresAt: session.expiresAt, created, user: publicUser(user) });
     }

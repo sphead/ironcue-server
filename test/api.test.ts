@@ -50,6 +50,7 @@ const put = (token: string, base: number, bytes: Uint8Array) =>
     }),
     env,
     keys,
+    keys,
   );
 
 const call = (method: string, path: string, opts: { token?: string; body?: unknown } = {}) =>
@@ -63,6 +64,7 @@ const call = (method: string, path: string, opts: { token?: string; body?: unkno
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     }),
     env,
+    keys,
     keys,
   );
 
@@ -215,4 +217,18 @@ test("partners: invite, accept, feed, goal, unlink", async () => {
   assert.equal((await call("DELETE", `/v1/partners/${b.user.id}`, { token: a.token })).status, 200);
   assert.equal(((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: unknown[] }).partners.length, 0);
   assert.equal(((await (await call("GET", "/v1/live/current", { token: b.token })).json()) as { session: unknown }).session, null, "unlinking ends live sessions");
+});
+
+test("sign in with Apple", async () => {
+  const appleClaims = { iss: "https://appleid.apple.com", aud: env.APPLE_BUNDLE_ID, sub: "001234.apple", email: "x@privaterelay.appleid.com", email_verified: "true", iat: now(), exp: now() + 600 };
+  let r = await call("POST", "/v1/auth/apple", { body: { idToken: await sign(appleClaims), name: "Priya" } });
+  assert.equal(r.status, 200);
+  const b = (await r.json()) as { user: { name: string; email: string } };
+  assert.equal(b.user.name, "Priya");
+  assert.equal(b.user.email, "x@privaterelay.appleid.com");
+  // A Google token can't be used on the Apple route, and vice versa.
+  assert.equal((await call("POST", "/v1/auth/apple", { body: { idToken: await sign(claims("g1")) } })).status, 401);
+  assert.equal((await call("POST", "/v1/auth/google", { body: { idToken: await sign(appleClaims) } })).status, 401);
+  // Wrong app
+  assert.equal((await call("POST", "/v1/auth/apple", { body: { idToken: await sign({ ...appleClaims, aud: "com.other.app" }) } })).status, 401);
 });

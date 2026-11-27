@@ -11,6 +11,8 @@ routes = [
 
 [vars]
 # Google "Web application" OAuth client ID (public). Android and iOS ask Google for ID tokens for this audience.
+# iPhone app bundle ID: the audience of Sign in with Apple tokens.
+APPLE_BUNDLE_ID = "com.ironcue.app"
 GOOGLE_CLIENT_ID = "355480282137-t2fosd6n757tgnj9kbjaiiq55791a96k.apps.googleusercontent.com"
 
 [[d1_databases]]
