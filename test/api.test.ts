@@ -168,37 +168,50 @@ test("backup: upload, conflict, download, delete with account", async () => {
   assert.equal(left?.n, 0, "backup deleted with the account");
 });
 
-test("partners: invite, accept, feed, goal, unlink", async () => {
-  const signIn = async (sub: string, name: string) =>
-    (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign({ ...claims(sub), name }) } })).json()) as { token: string; user: { id: string } };
-  const a = await signIn("pa", "Seemant");
-  const b = await signIn("pb", "Priya");
-  const c = await signIn("pc", "Third");
+type CrewJson = { id: string; ownerId: string; weeklyGoal: number; maxMembers: number; members: { id: string; name: string }[]; sync: { split: string; days: number[]; anchor: string; by: string } | null };
+const signInAs = async (sub: string, name: string) =>
+  (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign({ ...claims(sub), name }) } })).json()) as { token: string; user: { id: string } };
+const crewOf = async (token: string) => ((await (await call("GET", "/v1/crew", { token })).json()) as { crew: CrewJson | null }).crew;
+const makePro = (userId: string) =>
+  env.DB.prepare(
+    `INSERT INTO entitlements (store, token_hash, token, user_id, product_id, state, expires_at, auto_renew, test, checked_at, created_at)
+     VALUES ('google', ?1, ?1, ?2, 'ironcue_pro', 'SUBSCRIPTION_STATE_ACTIVE', ?3, 1, 1, ?4, ?4)`,
+  ).bind(`tok-${userId}`, userId, Date.now() + 30 * 86_400_000, Date.now()).run();
 
-  // Activity isn't stored without a partner.
+test("crew: invite link, join, feed, goal, live, leave", async () => {
+  const a = await signInAs("pa", "Seemant");
+  const b = await signInAs("pb", "Priya");
+  const c = await signInAs("pc", "Third");
+
+  // Activity isn't stored without a crew.
   const summary = { startedAt: 1_790_000_000_000, finishedAt: 1_790_003_600_000, title: "Push", sets: 12, volumeKg: 4200, minutes: 55,
     exercises: [{ name: "Bench press", sets: 4, best: "80×5", extra: "dropped" }], records: ["Bench press: new best 80 kg"], secret: "x" };
   let r = await call("PUT", "/v1/activity", { token: a.token, body: summary });
   assert.equal(((await r.json()) as { stored: boolean }).stored, false);
 
-  const inv = (await (await call("POST", "/v1/partners/invite", { token: a.token })).json()) as { code: string };
+  const inv = (await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string; url: string; maxMembers: number };
   assert.match(inv.code, /^[A-HJ-NP-Z2-9]{8}$/);
-  assert.equal((await call("POST", "/v1/partners/accept", { token: a.token, body: { code: inv.code } })).status, 400, "own code");
-  assert.equal((await call("POST", "/v1/partners/accept", { token: b.token, body: { code: "ZZZZZZZZ" } })).status, 400);
-  r = await call("POST", "/v1/partners/accept", { token: b.token, body: { code: inv.code.toLowerCase().slice(0, 4) + "-" + inv.code.slice(4).toLowerCase() } });
+  assert.equal(inv.url, `https://ironcue.app/join/?c=${inv.code}`);
+  assert.equal(inv.maxMembers, 2);
+  assert.equal(((await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string }).code, inv.code, "same code reused");
+  assert.equal(await crewOf(a.token), null, "a crew of one isn't shown yet");
+  assert.equal((await call("POST", "/v1/crew/join", { token: a.token, body: { code: inv.code } })).status, 400, "own code");
+  assert.equal((await call("POST", "/v1/crew/join", { token: b.token, body: { code: "ZZZZZZZZ" } })).status, 400);
+  r = await call("POST", "/v1/crew/join", { token: b.token, body: { code: inv.code.toLowerCase().slice(0, 4) + "-" + inv.code.slice(4).toLowerCase() } });
   assert.equal(r.status, 200);
-  assert.equal(((await r.json()) as { partner: { name: string } }).partner.name, "Seemant");
-  assert.equal((await call("POST", "/v1/partners/accept", { token: c.token, body: { code: inv.code } })).status, 400, "code is single-use");
+  assert.deepEqual(((await r.json()) as { crew: CrewJson }).crew.members.map((m) => m.name), ["Seemant", "Priya"]);
+  assert.equal((await call("POST", "/v1/crew/join", { token: c.token, body: { code: inv.code } })).status, 409, "free crew is full at 2");
+  assert.equal((await call("POST", "/v1/crew/invite", { token: b.token })).status, 409, "no room to invite");
 
-  // A third person can't link to someone who already has a partner.
-  const invC = (await (await call("POST", "/v1/partners/invite", { token: c.token })).json()) as { code: string };
-  assert.equal((await call("POST", "/v1/partners/accept", { token: a.token, body: { code: invC.code } })).status, 409);
+  // A third person with their own code can't pull someone out of their crew.
+  const invC = (await (await call("POST", "/v1/crew/invite", { token: c.token })).json()) as { code: string };
+  assert.equal((await call("POST", "/v1/crew/join", { token: a.token, body: { code: invC.code } })).status, 409);
 
-  const pa = ((await (await call("GET", "/v1/partners", { token: a.token })).json()) as { partners: { id: string; name: string; weeklyGoal: number }[] }).partners;
-  assert.deepEqual(pa.map((p) => p.name), ["Priya"]);
-  assert.equal(pa[0].weeklyGoal, 6);
+  const ca = (await crewOf(a.token))!;
+  assert.equal(ca.ownerId, a.user.id);
+  assert.equal(ca.weeklyGoal, 6);
 
-  // Feed: summaries cleaned; partners see each other, outsiders see nothing.
+  // Feed: summaries cleaned; the crew sees each other, outsiders see nothing.
   assert.equal((await call("PUT", "/v1/activity", { token: a.token, body: summary })).status, 200);
   const feedB = ((await (await call("GET", "/v1/feed", { token: b.token })).json()) as { items: Record<string, unknown>[] }).items;
   assert.equal(feedB.length, 1);
@@ -207,14 +220,13 @@ test("partners: invite, accept, feed, goal, unlink", async () => {
   assert.deepEqual(feedB[0].exercises, [{ name: "Bench press", sets: 4, best: "80×5" }]);
   assert.equal(((await (await call("GET", "/v1/feed", { token: c.token })).json()) as { items: unknown[] }).items.length, 0);
 
-  // Couple goal
-  assert.equal((await call("PUT", `/v1/partners/${b.user.id}/goal`, { token: a.token, body: { weeklyGoal: 8 } })).status, 200);
-  assert.equal((await call("PUT", `/v1/partners/${c.user.id}/goal`, { token: a.token, body: { weeklyGoal: 8 } })).status, 404);
-  assert.equal((await call("PUT", `/v1/partners/${b.user.id}/goal`, { token: a.token, body: { weeklyGoal: 99 } })).status, 400);
-  const pb = ((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: { weeklyGoal: number }[] }).partners;
-  assert.equal(pb[0].weeklyGoal, 8);
+  // Crew goal
+  assert.equal((await call("PUT", "/v1/crew/goal", { token: a.token, body: { weeklyGoal: 8 } })).status, 200);
+  assert.equal((await call("PUT", "/v1/crew/goal", { token: c.token, body: { weeklyGoal: 8 } })).status, 404);
+  assert.equal((await call("PUT", "/v1/crew/goal", { token: a.token, body: { weeklyGoal: 99 } })).status, 400);
+  assert.equal((await crewOf(b.token))!.weeklyGoal, 8);
 
-  // Live session: host creates, guest sees it as current, outsider can't connect.
+  // Live session: host creates, crew sees it as current, outsider can't connect.
   r = await call("POST", "/v1/live", { token: a.token, body: { title: "Legs", plan: [{ exercise: "Squat", sets: 4 }, { exercise: 5 }] } });
   const session = ((await r.json()) as { session: { id: string; plan: unknown[] } }).session;
   assert.equal(session.plan.length, 1);
@@ -223,17 +235,60 @@ test("partners: invite, accept, feed, goal, unlink", async () => {
   assert.equal(cur.hostName, "Seemant");
   assert.equal((await call("GET", `/v1/live/${session.id}/ws`, { token: c.token })).status, 404);
   assert.equal((await call("GET", `/v1/live/${session.id}/ws`, { token: b.token })).status, 426, "needs a websocket upgrade");
-  assert.equal((await call("POST", "/v1/live", { token: c.token, body: {} })).status, 409, "no partner");
+  assert.equal((await call("POST", "/v1/live", { token: c.token, body: {} })).status, 409, "no crew");
 
-  // Delete activity, unlink, partner's data disappears from my feed
+  // Delete activity; the owner leaves: crew of one closes, shared data is removed.
   assert.equal((await call("DELETE", "/v1/activity/1790000000000", { token: a.token })).status, 200);
   assert.equal(((await (await call("GET", "/v1/feed", { token: b.token })).json()) as { items: unknown[] }).items.length, 0);
   assert.equal((await call("PUT", "/v1/activity", { token: b.token, body: { ...summary, startedAt: 1_790_100_000_000 } })).status, 200);
-  assert.equal((await call("DELETE", `/v1/partners/${b.user.id}`, { token: a.token })).status, 200);
+  assert.equal((await call("POST", "/v1/crew/leave", { token: a.token })).status, 200);
   const leftover = await env.DB.prepare("SELECT COUNT(*) AS n FROM activity WHERE user_id IN (?, ?)").bind(a.user.id, b.user.id).first<{ n: number }>();
-  assert.equal(leftover?.n, 0, "unlinking removes shared summaries");
-  assert.equal(((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: unknown[] }).partners.length, 0);
-  assert.equal(((await (await call("GET", "/v1/live/current", { token: b.token })).json()) as { session: unknown }).session, null, "unlinking ends live sessions");
+  assert.equal(leftover?.n, 0, "leaving removes shared summaries");
+  assert.equal(await crewOf(b.token), null);
+  assert.equal(((await (await call("GET", "/v1/live/current", { token: b.token })).json()) as { session: unknown }).session, null, "closing the crew ends live sessions");
+  assert.equal((await call("POST", "/v1/crew/leave", { token: a.token })).status, 404);
+});
+
+test("crew: a Pro owner can have up to 6; members join free; owner can remove; ownership passes on", async () => {
+  const people = await Promise.all(["Owner", "M1", "M2", "M3", "M4", "M5", "M6"].map((n, i) => signInAs(`pro-${i}`, n)));
+  const [owner, ...rest] = people;
+  await makePro(owner.user.id);
+  const inv = (await (await call("POST", "/v1/crew/invite", { token: owner.token })).json()) as { code: string; maxMembers: number };
+  assert.equal(inv.maxMembers, 6);
+  for (const m of rest.slice(0, 5)) assert.equal((await call("POST", "/v1/crew/join", { token: m.token, body: { code: inv.code } })).status, 200);
+  assert.equal((await call("POST", "/v1/crew/join", { token: rest[5].token, body: { code: inv.code } })).status, 409, "full at 6");
+  assert.equal((await crewOf(rest[0].token))!.members.length, 6);
+
+  // Only the owner can remove someone; not themselves.
+  assert.equal((await call("DELETE", `/v1/crew/members/${rest[1].user.id}`, { token: rest[0].token })).status, 403);
+  assert.equal((await call("DELETE", `/v1/crew/members/${owner.user.id}`, { token: owner.token })).status, 404);
+  assert.equal((await call("DELETE", `/v1/crew/members/${rest[5].user.id}`, { token: owner.token })).status, 404, "not in the crew");
+  assert.equal((await call("DELETE", `/v1/crew/members/${rest[4].user.id}`, { token: owner.token })).status, 200);
+  assert.equal(await crewOf(rest[4].token), null);
+  // Any member can share the invite while there's room.
+  assert.equal((await call("POST", "/v1/crew/invite", { token: rest[0].token })).status, 200);
+
+  // Owner leaves: the longest-standing member takes over; the crew carries on.
+  assert.equal((await call("POST", "/v1/crew/leave", { token: owner.token })).status, 200);
+  const c = (await crewOf(rest[1].token))!;
+  assert.equal(c.ownerId, rest[0].user.id);
+  assert.equal(c.members.length, 4);
+  assert.equal(c.maxMembers, 2, "the new owner isn't Pro: no new places, nobody removed");
+  assert.equal((await call("POST", "/v1/crew/invite", { token: rest[1].token })).status, 409);
+
+  // Deleting an account leaves the crew cleanly.
+  assert.equal((await call("DELETE", "/v1/account", { token: rest[0].token })).status, 200);
+  assert.equal((await crewOf(rest[1].token))!.ownerId, rest[1].user.id);
+});
+
+test("crew: someone with only a code (crew of one) can join another crew", async () => {
+  const a = await signInAs("solo-a", "A");
+  const b = await signInAs("solo-b", "B");
+  const ia = (await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string };
+  await call("POST", "/v1/crew/invite", { token: b.token });
+  assert.equal((await call("POST", "/v1/crew/join", { token: b.token, body: { code: ia.code } })).status, 200);
+  const fresh = (await (await call("POST", "/v1/crew/invite", { token: a.token, body: { fresh: true } })).json()) as { code?: string; error?: string };
+  assert.equal(fresh.error, "crew_full");
 });
 
 test("sign in with Apple", async () => {
@@ -330,12 +385,12 @@ test("every private route rejects requests without a valid sign-in", async () =>
   const routes: Array<[string, string, unknown?]> = [
     ["GET", "/v1/me"], ["POST", "/v1/auth/signout", {}], ["DELETE", "/v1/account"],
     ["GET", "/v1/backup/meta"], ["GET", "/v1/backup"],
-    ["GET", "/v1/partners"], ["POST", "/v1/partners/invite", {}], ["POST", "/v1/partners/accept", { code: "ABCDEFGH" }],
-    ["DELETE", `/v1/partners/${uuid}`], ["PUT", `/v1/partners/${uuid}/goal`, { weeklyGoal: 3 }],
+    ["GET", "/v1/crew"], ["POST", "/v1/crew/invite", {}], ["POST", "/v1/crew/join", { code: "ABCDEFGH" }], ["POST", "/v1/crew/leave", {}],
+    ["DELETE", `/v1/crew/members/${uuid}`], ["PUT", "/v1/crew/goal", { weeklyGoal: 3 }],
     ["PUT", "/v1/activity", { startedAt: 1_790_000_000_000 }], ["DELETE", "/v1/activity/1790000000000"], ["GET", "/v1/feed"],
     ["POST", "/v1/live", {}], ["GET", "/v1/live/current"], ["GET", `/v1/live/${uuid}/ws`], ["POST", `/v1/live/${uuid}/end`, {}],
     ["GET", "/v1/pro"], ["POST", "/v1/pro/google", { purchaseToken: "token-a-1234567890" }],
-    ["PUT", `/v1/partners/${uuid}/sync`, { split: null }], ["PUT", "/v1/scores", { period: "2026-11", pct: 1, lifts: 1, sessions: 1 }],
+    ["PUT", "/v1/crew/sync", { split: null }], ["PUT", "/v1/scores", { period: "2026-11", pct: 1, lifts: 1, sessions: 1 }],
   ];
   for (const [m, p, body] of routes) {
     for (const token of [undefined, "x".repeat(43), "not a token!"]) {
@@ -369,8 +424,8 @@ test("random input never crashes the server", async () => {
       }
     }
   };
-  const posts = ["/v1/auth/google", "/v1/auth/apple", "/v1/partners/accept", "/v1/live", "/v1/pro/google"];
-  const puts = ["/v1/activity", "/v1/scores", "/v1/partners/00000000-0000-4000-8000-000000000000/goal", "/v1/partners/00000000-0000-4000-8000-000000000000/sync"];
+  const posts = ["/v1/auth/google", "/v1/auth/apple", "/v1/crew/join", "/v1/crew/invite", "/v1/live", "/v1/pro/google"];
+  const puts = ["/v1/activity", "/v1/scores", "/v1/crew/goal", "/v1/crew/sync"];
   for (let i = 0; i < 300; i++) {
     const path = pick([...posts, ...puts]);
     const method = puts.includes(path) ? "PUT" : "POST";
@@ -404,14 +459,15 @@ test("sessions: capped at 20 per account; nightly clean-up removes expired data"
   assert.equal(n?.n, 20);
 
   await env.DB.prepare("UPDATE sessions SET expires_at = 1 WHERE user_id = ?").bind(me).run();
-  await env.DB.prepare("INSERT INTO partner_invites (code, user_id, created_at, expires_at) VALUES ('OLDCODE2', ?, 1, 2)").bind(me).run();
+  await env.DB.prepare("INSERT INTO crews (id, owner_id, created_at) VALUES ('00000000-0000-4000-8000-0000000000c1', ?, 1)").bind(me).run();
+  await env.DB.prepare("INSERT INTO crew_invites (code, crew_id, created_by, created_at, expires_at) VALUES ('OLDCODE2', '00000000-0000-4000-8000-0000000000c1', ?, 1, 2)").bind(me).run();
   await cleanup(env);
   assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").bind(me).first<{ n: number }>())?.n, 0);
-  assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM partner_invites WHERE code = 'OLDCODE2'").first<{ n: number }>())?.n, 0);
+  assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM crew_invites WHERE code = 'OLDCODE2'").first<{ n: number }>())?.n, 0);
   assert.equal((await call("GET", "/v1/me", { token: last })).status, 401, "expired sign-in no longer works");
 });
 
-test("synced program and fair-fight scores between partners", async () => {
+test("synced program and fair-fight scores in a crew", async () => {
   const signIn = async (sub_: string, name: string) =>
     (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign({ ...claims(sub_), name }) } })).json()) as { token: string; user: { id: string } };
   const a = await signIn("sync-a", "Seemant");
@@ -421,10 +477,10 @@ test("synced program and fair-fight scores between partners", async () => {
 
   // Not linked yet: scores aren't kept, sync can't be set.
   assert.equal(((await (await call("PUT", "/v1/scores", { token: a.token, body: score })).json()) as { stored: boolean }).stored, false);
-  assert.equal((await call("PUT", `/v1/partners/${b.user.id}/sync`, { token: a.token, body: { split: "UPPER_LOWER", days: [1, 3, 5], anchor: "2026-11-23" } })).status, 404);
+  assert.equal((await call("PUT", "/v1/crew/sync", { token: a.token, body: { split: "UPPER_LOWER", days: [1, 3, 5], anchor: "2026-11-23" } })).status, 404);
 
-  const inv = (await (await call("POST", "/v1/partners/invite", { token: a.token })).json()) as { code: string };
-  assert.equal((await call("POST", "/v1/partners/accept", { token: b.token, body: { code: inv.code } })).status, 200);
+  const inv = (await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string };
+  assert.equal((await call("POST", "/v1/crew/join", { token: b.token, body: { code: inv.code } })).status, 200);
 
   // Sync settings: validated, visible to both
   const bad = [
@@ -436,12 +492,12 @@ test("synced program and fair-fight scores between partners", async () => {
     { split: "UPPER_LOWER", days: [1, 3], anchor: "23/11/2026" },
     {},
   ];
-  for (const body of bad) assert.equal((await call("PUT", `/v1/partners/${b.user.id}/sync`, { token: a.token, body })).status, 400, JSON.stringify(body));
-  let r = await call("PUT", `/v1/partners/${b.user.id}/sync`, { token: a.token, body: { split: "UPPER_LOWER", days: [5, 1, 3, 3], anchor: "2026-11-23" } });
+  for (const body of bad) assert.equal((await call("PUT", "/v1/crew/sync", { token: a.token, body })).status, 400, JSON.stringify(body));
+  const r = await call("PUT", "/v1/crew/sync", { token: a.token, body: { split: "UPPER_LOWER", days: [5, 1, 3, 3], anchor: "2026-11-23" } });
   assert.equal(r.status, 200);
-  const pb = ((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: { sync: { split: string; days: number[]; anchor: string; by: string } }[] }).partners[0];
-  assert.deepEqual([pb.sync.split, pb.sync.days, pb.sync.anchor, pb.sync.by], ["UPPER_LOWER", [1, 3, 5], "2026-11-23", a.user.id]);
-  assert.equal((await call("PUT", `/v1/partners/${a.user.id}/sync`, { token: c.token, body: { split: null } })).status, 404, "not your partner");
+  const pb = (await crewOf(b.token))!;
+  assert.deepEqual([pb.sync!.split, pb.sync!.days, pb.sync!.anchor, pb.sync!.by], ["UPPER_LOWER", [1, 3, 5], "2026-11-23", a.user.id]);
+  assert.equal((await call("PUT", "/v1/crew/sync", { token: c.token, body: { split: null } })).status, 404, "not in a crew");
 
   // Scores: cleaned, both see both, outsiders see nothing
   for (const body of [{ ...score, period: "2026-13" }, { ...score, pct: 99 }, { ...score, lifts: -1 }, { ...score, sessions: 1.5 }, { period: "2026-11" }]) {
@@ -457,10 +513,9 @@ test("synced program and fair-fight scores between partners", async () => {
   assert.equal(((await (await call("GET", "/v1/feed", { token: c.token })).json()) as { scores: unknown[] }).scores.length, 0);
 
   // Turn sync off; unlinking removes scores
-  assert.equal((await call("PUT", `/v1/partners/${a.user.id}/sync`, { token: b.token, body: { split: null } })).status, 200);
-  const pa = ((await (await call("GET", "/v1/partners", { token: a.token })).json()) as { partners: { sync: unknown }[] }).partners[0];
-  assert.equal(pa.sync, null);
-  assert.equal((await call("DELETE", `/v1/partners/${b.user.id}`, { token: a.token })).status, 200);
+  assert.equal((await call("PUT", "/v1/crew/sync", { token: b.token, body: { split: null } })).status, 200);
+  assert.equal((await crewOf(a.token))!.sync, null);
+  assert.equal((await call("POST", "/v1/crew/leave", { token: a.token })).status, 200);
   const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM fair_scores WHERE user_id IN (?, ?)").bind(a.user.id, b.user.id).first<{ n: number }>();
   assert.equal(left?.n, 0);
 });

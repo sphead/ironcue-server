@@ -3,7 +3,7 @@ import { within, type Limiter } from "./limits.ts";
 import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
-import { acceptInvite, cleanScore, cleanSummary, cleanSync, putScore, scores, setSync, createInvite, deleteActivity, feed, isPartner, normalizeCode, partnersOf, putActivity, setWeeklyGoal, unlink } from "./partners.ts";
+import { cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
@@ -29,7 +29,8 @@ export interface Deps {
   play?: PlayApi | null;
 }
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
+const JOIN_URL = "https://ironcue.app/join/?c=";
 const LIVE_HOURS = 6;
 const MAX_BODY = 16 * 1024;
 
@@ -77,8 +78,14 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
 
   const live = /^\/v1\/live\/([0-9a-f-]{36})\/(ws|end)$/.exec(url.pathname);
   if (live) return liveRoute(request, env, live[1], live[2] as "ws" | "end");
-  const partnerPath = /^\/v1\/partners\/([0-9a-f-]{36})(\/goal|\/sync)?$/.exec(url.pathname);
-  if (partnerPath) return partnerRoute(request, env, partnerPath[1], partnerPath[2] ?? "");
+  const isPro: ProCheck = async (userId) => (await proStatus(env, play, userId)).pro;
+  const kickPath = /^\/v1\/crew\/members\/([0-9a-f-]{36})$/.exec(url.pathname);
+  if (kickPath && request.method === "DELETE") {
+    const auth = await authenticate(env, request);
+    if (!auth) return err("unauthorized", 401);
+    const r = await kick(env, auth.user.id, kickPath[1]);
+    return r === "ok" ? json({ crew: await crewOf(env, auth.user.id, isPro) }) : err(r, r === "not_owner" ? 403 : 404);
+  }
   const activityPath = /^\/v1\/activity\/(\d{13})$/.exec(url.pathname);
   if (activityPath && request.method === "DELETE") {
     const auth = await authenticate(env, request);
@@ -184,30 +191,60 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       return r.ok ? json({ version: r.version }) : json({ error: "conflict", version: r.current }, 409);
     }
 
-    // ---- partner mode
-    case "GET /v1/partners": {
+    // ---- crew (training partners: 2 people, or up to 6 when the owner has Pro)
+    case "GET /v1/crew": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
-      return json({ partners: await partnersOf(env, auth.user.id) });
+      const crew = await crewOf(env, auth.user.id, isPro);
+      return json({ crew: crew && crew.members.length > 1 ? crew : null, pending: crew && crew.members.length <= 1 ? crew.id : null });
     }
 
-    case "POST /v1/partners/invite": {
+    // Get (or make) the crew's invite. Starts a crew if you don't have one.
+    case "POST /v1/crew/invite": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
       if (!(await within(env.RL_SENSITIVE, `invite:${auth.user.id}`))) return tooMany();
-      if ((await partnersOf(env, auth.user.id)).length > 0) return err("already_linked", 409);
-      return json(await createInvite(env, auth.user.id));
+      const body = await readJson(request);
+      const r = await createInvite(env, auth.user.id, isPro, body?.fresh === true);
+      if (!r.ok) return err(r.error, 409);
+      return json({ code: r.code, expiresAt: r.expiresAt, url: JOIN_URL + r.code, maxMembers: r.crew.maxMembers, members: r.crew.members.length });
     }
 
-    case "POST /v1/partners/accept": {
+    case "POST /v1/crew/join": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
       if (!(await within(env.RL_SENSITIVE, `code:${auth.user.id}`))) return tooMany();
       const body = await readJson(request);
       const code = normalizeCode(body?.code);
       if (!code) return err("invalid_code", 400);
-      const r = await acceptInvite(env, auth.user.id, code);
-      return r.ok ? json({ partner: r.partner }) : err(r.error, r.error === "already_linked" ? 409 : 400);
+      const r = await joinCrew(env, auth.user.id, code, isPro);
+      return r.ok ? json({ crew: r.crew }) : err(r.error, r.error === "invalid_code" || r.error === "own_crew" ? 400 : 409);
+    }
+
+    case "POST /v1/crew/leave": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return (await leaveCrew(env, auth.user.id)) ? json({ ok: true }) : err("not_found", 404);
+    }
+
+    case "PUT /v1/crew/goal": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const g = body?.weeklyGoal;
+      if (typeof g !== "number" || !Number.isInteger(g) || g < 1 || g > 42) return err("bad_request", 400);
+      if (!(await inCrew(env, auth.user.id))) return err("not_found", 404);
+      return (await setWeeklyGoal(env, auth.user.id, g)) ? json({ ok: true, weeklyGoal: g }) : err("not_found", 404);
+    }
+
+    case "PUT /v1/crew/sync": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const sync = body ? cleanSync(body) : undefined;
+      if (sync === undefined) return err("bad_request", 400);
+      if (!(await inCrew(env, auth.user.id))) return err("not_found", 404);
+      return (await setSync(env, auth.user.id, sync)) ? json({ ok: true, sync }) : err("not_found", 404);
     }
 
     // Finished-workout summaries shared with partners.
@@ -218,8 +255,8 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const body = await readJson(request);
       const summary = body && cleanSummary(body);
       if (!summary) return err("bad_request", 400);
-      // Only kept while you have a partner: nothing to show otherwise.
-      if ((await partnersOf(env, auth.user.id)).length === 0) return json({ ok: true, stored: false });
+      // Only kept while you're in a crew: nothing to show otherwise.
+      if (!(await inCrew(env, auth.user.id))) return json({ ok: true, stored: false });
       await putActivity(env, auth.user.id, summary);
       return json({ ok: true, stored: true });
     }
@@ -238,7 +275,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const body = await readJson(request);
       const s = body && cleanScore(body);
       if (!s) return err("bad_request", 400);
-      if ((await partnersOf(env, auth.user.id)).length === 0) return json({ ok: true, stored: false });
+      if (!(await inCrew(env, auth.user.id))) return json({ ok: true, stored: false });
       await putScore(env, auth.user.id, s);
       return json({ ok: true, stored: true });
     }
@@ -248,8 +285,8 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
       if (!(await within(env.RL_SENSITIVE, `live:${auth.user.id}`))) return tooMany();
-      const partner = (await partnersOf(env, auth.user.id))[0];
-      if (!partner) return err("no_partner", 409);
+      const crewId = await crewIdOf(env, auth.user.id);
+      if (!crewId || !(await inCrew(env, auth.user.id))) return err("no_partner", 409);
       const body = await readJson(request);
       const plan = Array.isArray(body?.plan) ? body!.plan.slice(0, 20) : [];
       const cleanPlan = plan
@@ -259,11 +296,9 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const id = crypto.randomUUID();
       const now = Date.now();
       await env.DB.batch([
-        env.DB.prepare(
-          "UPDATE live_sessions SET ended_at = ? WHERE ended_at IS NULL AND (host_id IN (?, ?) OR guest_id IN (?, ?))",
-        ).bind(now, auth.user.id, partner.id, auth.user.id, partner.id),
-        env.DB.prepare("INSERT INTO live_sessions (id, host_id, guest_id, title, plan, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-          .bind(id, auth.user.id, partner.id, title, JSON.stringify(cleanPlan), now),
+        env.DB.prepare("UPDATE crew_live SET ended_at = ? WHERE crew_id = ? AND ended_at IS NULL").bind(now, crewId),
+        env.DB.prepare("INSERT INTO crew_live (id, crew_id, host_id, title, plan, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .bind(id, crewId, auth.user.id, title, JSON.stringify(cleanPlan), now),
       ]);
       return json({ session: { id, hostId: auth.user.id, hostName: auth.user.display_name, title, plan: cleanPlan, createdAt: now } });
     }
@@ -273,8 +308,8 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!auth) return err("unauthorized", 401);
       const row = await env.DB.prepare(
         `SELECT l.id, l.host_id, u.display_name AS host_name, l.title, l.plan, l.created_at
-           FROM live_sessions l JOIN users u ON u.id = l.host_id
-          WHERE (l.host_id = ?1 OR l.guest_id = ?1) AND l.ended_at IS NULL AND l.created_at > ?2
+           FROM crew_live l JOIN crew_members m ON m.crew_id = l.crew_id AND m.user_id = ?1 JOIN users u ON u.id = l.host_id
+          WHERE l.ended_at IS NULL AND l.created_at > ?2
           ORDER BY l.created_at DESC LIMIT 1`,
       )
         .bind(auth.user.id, Date.now() - LIVE_HOURS * 3_600_000)
@@ -331,51 +366,37 @@ function tooMany(): Response {
 export async function cleanup(env: Env, now = Date.now()): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
-    env.DB.prepare("DELETE FROM partner_invites WHERE expires_at < ?").bind(now),
-    env.DB.prepare("DELETE FROM live_sessions WHERE created_at < ?").bind(now - 2 * 86_400_000),
+    env.DB.prepare("DELETE FROM crew_invites WHERE expires_at < ?").bind(now),
+    env.DB.prepare("DELETE FROM crew_live WHERE created_at < ?").bind(now - 2 * 86_400_000),
   ]);
 }
 
-async function partnerRoute(request: Request, env: Env, partnerId: string, sub: string): Promise<Response> {
-  const auth = await authenticate(env, request);
-  if (!auth) return err("unauthorized", 401);
-  const goal = sub === "/goal";
-  if (sub === "/sync" && request.method === "PUT") {
-    const body = await readJson(request);
-    const sync = body ? cleanSync(body) : undefined;
-    if (sync === undefined) return err("bad_request", 400);
-    return (await setSync(env, auth.user.id, partnerId, sync)) ? json({ ok: true, sync }) : err("not_found", 404);
-  }
-  if (sub === "" && request.method === "DELETE") {
-    return (await unlink(env, auth.user.id, partnerId)) ? json({ ok: true }) : err("not_found", 404);
-  }
-  if (goal && request.method === "PUT") {
-    const body = await readJson(request);
-    const g = body?.weeklyGoal;
-    if (typeof g !== "number" || !Number.isInteger(g) || g < 1 || g > 28) return err("bad_request", 400);
-    return (await setWeeklyGoal(env, auth.user.id, partnerId, g)) ? json({ ok: true, weeklyGoal: g }) : err("not_found", 404);
-  }
-  return err("not_found", 404);
+/** In a crew with at least one other person. */
+async function inCrew(env: Env, userId: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM crew_members m2 JOIN crew_members m1 ON m1.crew_id = m2.crew_id WHERE m1.user_id = ?",
+  )
+    .bind(userId)
+    .first<{ n: number }>();
+  return (row?.n ?? 0) > 1;
 }
 
 async function liveRoute(request: Request, env: Env, id: string, action: "ws" | "end"): Promise<Response> {
   const auth = await authenticate(env, request);
   if (!auth) return err("unauthorized", 401);
   const row = await env.DB.prepare(
-    "SELECT host_id, guest_id, ended_at, created_at FROM live_sessions WHERE id = ? AND (host_id = ?2 OR guest_id = ?2)",
+    "SELECT l.ended_at, l.created_at FROM crew_live l JOIN crew_members m ON m.crew_id = l.crew_id AND m.user_id = ? WHERE l.id = ?",
   )
-    .bind(id, auth.user.id)
-    .first<{ host_id: string; guest_id: string; ended_at: number | null; created_at: number }>();
+    .bind(auth.user.id, id)
+    .first<{ ended_at: number | null; created_at: number }>();
   if (!row) return err("not_found", 404);
-  const otherId = row.host_id === auth.user.id ? row.guest_id : row.host_id;
   if (action === "end") {
     if (request.method !== "POST") return err("not_found", 404);
-    await env.DB.prepare("UPDATE live_sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(Date.now(), id).run();
+    await env.DB.prepare("UPDATE crew_live SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(Date.now(), id).run();
     return json({ ok: true });
   }
   if (request.method !== "GET") return err("not_found", 404);
   if (row.ended_at || row.created_at < Date.now() - LIVE_HOURS * 3_600_000) return err("ended", 410);
-  if (!(await isPartner(env, auth.user.id, otherId))) return err("not_found", 404);
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return err("expected_websocket", 426);
   const headers = new Headers(request.headers);
   headers.delete("authorization");

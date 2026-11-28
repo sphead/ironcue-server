@@ -1,10 +1,13 @@
 import type { Env } from "./router.ts";
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
-const INVITE_HOURS = 24;
+const INVITE_DAYS = 7;
 const FEED_DAYS = 120;
+/** Crew size: free crews are a pair; an owner with Pro can have up to 6. */
+export const FREE_CREW = 2;
+export const PRO_CREW = 6;
 
-export interface PairSync {
+export interface CrewSync {
   split: string;
   days: number[];
   anchor: string;
@@ -12,18 +15,28 @@ export interface PairSync {
   updatedAt: number | null;
 }
 
-export interface Partner {
+export interface Member {
   id: string;
   name: string;
   since: number;
+}
+
+export interface Crew {
+  id: string;
+  ownerId: string;
+  createdAt: number;
   weeklyGoal: number;
   /** Synced program (null = off). */
-  sync: PairSync | null;
+  sync: CrewSync | null;
+  /** Everyone, you included, oldest member first. */
+  members: Member[];
+  maxMembers: number;
 }
 
 export const SPLITS = new Set(["FULL_BODY", "UPPER_LOWER", "PUSH_PULL_LEGS"]);
 
-const pair = (a: string, b: string): [string, string] => (a < b ? [a, b] : [b, a]);
+/** Is the user Pro right now? (Passed in so tests and the router decide how to check.) */
+export type ProCheck = (userId: string) => Promise<boolean>;
 
 export function newCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
@@ -36,83 +49,160 @@ export function normalizeCode(raw: unknown): string | null {
   return /^[A-HJ-NP-Z2-9]{8}$/.test(c) ? c : null;
 }
 
-export async function partnersOf(env: Env, userId: string): Promise<Partner[]> {
+export async function crewIdOf(env: Env, userId: string): Promise<string | null> {
+  return (await env.DB.prepare("SELECT crew_id FROM crew_members WHERE user_id = ?").bind(userId).first<{ crew_id: string }>())?.crew_id ?? null;
+}
+
+/** The user's crew mates (not the user), for sharing checks. */
+export async function crewMateIds(env: Env, userId: string): Promise<string[]> {
   const rows = await env.DB.prepare(
-    `SELECT u.id, u.display_name AS name, p.created_at AS since, p.weekly_goal AS goal,
-            p.sync_split, p.sync_days, p.sync_anchor, p.sync_by, p.sync_updated_at
-       FROM partners p JOIN users u ON u.id = CASE WHEN p.user_a = ?1 THEN p.user_b ELSE p.user_a END
-      WHERE (p.user_a = ?1 OR p.user_b = ?1) AND u.deleted_at IS NULL`,
+    "SELECT m2.user_id FROM crew_members m1 JOIN crew_members m2 ON m2.crew_id = m1.crew_id AND m2.user_id <> m1.user_id WHERE m1.user_id = ?",
   )
     .bind(userId)
-    .all<{
-      id: string; name: string; since: number; goal: number;
+    .all<{ user_id: string }>();
+  return rows.results.map((r) => r.user_id);
+}
+
+export async function crewOf(env: Env, userId: string, isPro: ProCheck): Promise<Crew | null> {
+  const c = await env.DB.prepare(
+    `SELECT c.id, c.owner_id, c.created_at, c.weekly_goal, c.sync_split, c.sync_days, c.sync_anchor, c.sync_by, c.sync_updated_at
+       FROM crews c JOIN crew_members m ON m.crew_id = c.id WHERE m.user_id = ?`,
+  )
+    .bind(userId)
+    .first<{
+      id: string; owner_id: string; created_at: number; weekly_goal: number;
       sync_split: string | null; sync_days: string | null; sync_anchor: string | null; sync_by: string | null; sync_updated_at: number | null;
     }>();
-  return rows.results.map((r) => ({
-    id: r.id,
-    name: r.name || "Partner",
-    since: r.since,
-    weeklyGoal: r.goal,
+  if (!c) return null;
+  const members = await env.DB.prepare(
+    `SELECT u.id, u.display_name AS name, m.joined_at AS since FROM crew_members m JOIN users u ON u.id = m.user_id
+      WHERE m.crew_id = ? AND u.deleted_at IS NULL ORDER BY m.joined_at, u.id`,
+  )
+    .bind(c.id)
+    .all<{ id: string; name: string; since: number }>();
+  return {
+    id: c.id,
+    ownerId: c.owner_id,
+    createdAt: c.created_at,
+    weeklyGoal: c.weekly_goal,
     sync:
-      r.sync_split && r.sync_days && r.sync_anchor
-        ? { split: r.sync_split, days: r.sync_days.split(",").map(Number), anchor: r.sync_anchor, by: r.sync_by, updatedAt: r.sync_updated_at }
+      c.sync_split && c.sync_days && c.sync_anchor
+        ? { split: c.sync_split, days: c.sync_days.split(",").map(Number), anchor: c.sync_anchor, by: c.sync_by, updatedAt: c.sync_updated_at }
         : null,
-  }));
+    members: members.results.map((m) => ({ id: m.id, name: m.name || "Member", since: m.since })),
+    maxMembers: (await isPro(c.owner_id)) ? PRO_CREW : FREE_CREW,
+  };
 }
 
-export async function isPartner(env: Env, a: string, b: string): Promise<boolean> {
-  const [x, y] = pair(a, b);
-  return !!(await env.DB.prepare("SELECT 1 AS ok FROM partners WHERE user_a = ? AND user_b = ?").bind(x, y).first());
-}
+export type InviteResult = { ok: true; code: string; expiresAt: number; crew: Crew } | { ok: false; error: "crew_full" };
 
-/** A fresh invite code (replaces any earlier one from this user). */
-export async function createInvite(env: Env, userId: string): Promise<{ code: string; expiresAt: number }> {
+/** The crew's invite code (made on first use; reused until it expires). Starts a crew if you don't have one. */
+export async function createInvite(env: Env, userId: string, isPro: ProCheck, fresh = false): Promise<InviteResult> {
   const now = Date.now();
+  let crewId = await crewIdOf(env, userId);
+  if (!crewId) {
+    crewId = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO crews (id, owner_id, created_at) VALUES (?, ?, ?)").bind(crewId, userId, now),
+      env.DB.prepare("INSERT INTO crew_members (crew_id, user_id, joined_at) VALUES (?, ?, ?)").bind(crewId, userId, now),
+    ]);
+  }
+  const crew = (await crewOf(env, userId, isPro))!;
+  if (crew.members.length >= crew.maxMembers) return { ok: false, error: "crew_full" };
+  const existing = fresh
+    ? null
+    : await env.DB.prepare("SELECT code, expires_at FROM crew_invites WHERE crew_id = ? AND expires_at > ?").bind(crewId, now).first<{ code: string; expires_at: number }>();
+  if (existing) return { ok: true, code: existing.code, expiresAt: existing.expires_at, crew };
   const code = newCode();
-  const expiresAt = now + INVITE_HOURS * 3_600_000;
+  const expiresAt = now + INVITE_DAYS * 86_400_000;
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM partner_invites WHERE user_id = ? OR expires_at < ?").bind(userId, now),
-    env.DB.prepare("INSERT INTO partner_invites (code, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").bind(code, userId, now, expiresAt),
+    env.DB.prepare("DELETE FROM crew_invites WHERE crew_id = ? OR expires_at < ?").bind(crewId, now),
+    env.DB.prepare("INSERT INTO crew_invites (code, crew_id, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)").bind(code, crewId, userId, now, expiresAt),
   ]);
-  return { code, expiresAt };
+  return { ok: true, code, expiresAt, crew };
 }
 
-export type AcceptResult = { ok: true; partner: Partner } | { ok: false; error: "invalid_code" | "own_code" | "already_linked" };
+export type JoinResult =
+  | { ok: true; crew: Crew }
+  | { ok: false; error: "invalid_code" | "own_crew" | "already_in_crew" | "crew_full" };
 
-/** One partner at a time for now (training groups can come later). */
-export async function acceptInvite(env: Env, userId: string, code: string): Promise<AcceptResult> {
+export async function joinCrew(env: Env, userId: string, code: string, isPro: ProCheck): Promise<JoinResult> {
   const now = Date.now();
-  const inv = await env.DB.prepare("SELECT user_id FROM partner_invites WHERE code = ? AND expires_at > ?").bind(code, now).first<{ user_id: string }>();
+  const inv = await env.DB.prepare("SELECT crew_id FROM crew_invites WHERE code = ? AND expires_at > ?").bind(code, now).first<{ crew_id: string }>();
   if (!inv) return { ok: false, error: "invalid_code" };
-  if (inv.user_id === userId) return { ok: false, error: "own_code" };
-  if ((await partnersOf(env, userId)).length > 0 || (await partnersOf(env, inv.user_id)).length > 0) return { ok: false, error: "already_linked" };
-  const [a, b] = pair(userId, inv.user_id);
+  const mine = await crewIdOf(env, userId);
+  if (mine === inv.crew_id) return { ok: false, error: "own_crew" };
+  if (mine) {
+    // A crew of one (you only made a code) is dropped so you can join someone else's.
+    const n = (await env.DB.prepare("SELECT COUNT(*) AS n FROM crew_members WHERE crew_id = ?").bind(mine).first<{ n: number }>())?.n ?? 0;
+    if (n > 1) return { ok: false, error: "already_in_crew" };
+    await env.DB.prepare("DELETE FROM crews WHERE id = ?").bind(mine).run();
+    await env.DB.prepare("DELETE FROM crew_members WHERE crew_id = ?").bind(mine).run();
+    await env.DB.prepare("DELETE FROM crew_invites WHERE crew_id = ?").bind(mine).run();
+  }
+  const owner = await env.DB.prepare("SELECT owner_id FROM crews WHERE id = ?").bind(inv.crew_id).first<{ owner_id: string }>();
+  if (!owner) return { ok: false, error: "invalid_code" };
+  const max = (await isPro(owner.owner_id)) ? PRO_CREW : FREE_CREW;
+  // Insert only while there's room (checked in the same statement, so two people can't both take the last place).
+  const r = await env.DB.prepare(
+    `INSERT INTO crew_members (crew_id, user_id, joined_at)
+       SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM crew_members WHERE crew_id = ?1) < ?4`,
+  )
+    .bind(inv.crew_id, userId, now, max)
+    .run();
+  if (r.meta.changes !== 1) return { ok: false, error: "crew_full" };
+  return { ok: true, crew: (await crewOf(env, userId, isPro))! };
+}
+
+/** Leaving deletes what you shared. The owner's place passes to the longest member; a crew of one is closed. */
+export async function leaveCrew(env: Env, userId: string): Promise<boolean> {
+  const crewId = await crewIdOf(env, userId);
+  if (!crewId) return false;
+  await removeMember(env, crewId, userId);
+  return true;
+}
+
+/** Owner only: remove someone from the crew. */
+export async function kick(env: Env, ownerId: string, memberId: string): Promise<"ok" | "not_owner" | "not_found"> {
+  const crewId = await crewIdOf(env, ownerId);
+  if (!crewId) return "not_found";
+  const crew = await env.DB.prepare("SELECT owner_id FROM crews WHERE id = ?").bind(crewId).first<{ owner_id: string }>();
+  if (crew?.owner_id !== ownerId) return "not_owner";
+  if (memberId === ownerId || (await crewIdOf(env, memberId)) !== crewId) return "not_found";
+  await removeMember(env, crewId, memberId);
+  return "ok";
+}
+
+async function removeMember(env: Env, crewId: string, userId: string): Promise<void> {
+  const now = Date.now();
   await env.DB.batch([
-    env.DB.prepare("INSERT OR IGNORE INTO partners (user_a, user_b, created_at) VALUES (?, ?, ?)").bind(a, b, now),
-    env.DB.prepare("DELETE FROM partner_invites WHERE code = ? OR user_id = ? OR user_id = ?").bind(code, userId, inv.user_id),
+    env.DB.prepare("DELETE FROM crew_members WHERE crew_id = ? AND user_id = ?").bind(crewId, userId),
+    // Shared summaries and scores only exist for the crew to see.
+    env.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM fair_scores WHERE user_id = ?").bind(userId),
+    env.DB.prepare("UPDATE crew_live SET ended_at = ? WHERE crew_id = ? AND host_id = ? AND ended_at IS NULL").bind(now, crewId, userId),
   ]);
-  const partner = (await partnersOf(env, userId)).find((p) => p.id === inv.user_id);
-  return partner ? { ok: true, partner } : { ok: false, error: "invalid_code" };
+  const left = await env.DB.prepare("SELECT user_id FROM crew_members WHERE crew_id = ? ORDER BY joined_at, user_id").bind(crewId).all<{ user_id: string }>();
+  if (left.results.length <= 1) {
+    const last = left.results[0]?.user_id;
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM crew_invites WHERE crew_id = ?").bind(crewId),
+      env.DB.prepare("DELETE FROM crew_live WHERE crew_id = ?").bind(crewId),
+      env.DB.prepare("DELETE FROM crew_members WHERE crew_id = ?").bind(crewId),
+      env.DB.prepare("DELETE FROM crews WHERE id = ?").bind(crewId),
+      env.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(last ?? ""),
+      env.DB.prepare("DELETE FROM fair_scores WHERE user_id = ?").bind(last ?? ""),
+    ]);
+  } else {
+    await env.DB.prepare("UPDATE crews SET owner_id = ? WHERE id = ? AND owner_id = ?").bind(left.results[0].user_id, crewId, userId).run();
+  }
 }
 
-export async function unlink(env: Env, userId: string, partnerId: string): Promise<boolean> {
-  const [a, b] = pair(userId, partnerId);
-  const r = await env.DB.prepare("DELETE FROM partners WHERE user_a = ? AND user_b = ?").bind(a, b).run();
-  // Shared summaries and scores only exist for the partner to see: remove both people's.
-  await env.DB.prepare("DELETE FROM activity WHERE user_id IN (?, ?)").bind(a, b).run();
-  await env.DB.prepare("DELETE FROM fair_scores WHERE user_id IN (?, ?)").bind(a, b).run();
-  await env.DB.prepare("UPDATE live_sessions SET ended_at = ? WHERE ended_at IS NULL AND ((host_id = ? AND guest_id = ?) OR (host_id = ? AND guest_id = ?))")
-    .bind(Date.now(), userId, partnerId, partnerId, userId)
-    .run();
-  return r.meta.changes === 1;
-}
-
-export async function setWeeklyGoal(env: Env, userId: string, partnerId: string, goal: number): Promise<boolean> {
-  const [a, b] = pair(userId, partnerId);
-  const r = await env.DB.prepare("UPDATE partners SET weekly_goal = ?, goal_updated_at = ? WHERE user_a = ? AND user_b = ?")
-    .bind(goal, Date.now(), a, b)
-    .run();
-  return r.meta.changes === 1;
+export async function setWeeklyGoal(env: Env, userId: string, goal: number): Promise<boolean> {
+  const crewId = await crewIdOf(env, userId);
+  if (!crewId) return false;
+  await env.DB.prepare("UPDATE crews SET weekly_goal = ?, goal_updated_at = ? WHERE id = ?").bind(goal, Date.now(), crewId).run();
+  return true;
 }
 
 // ---------------------------------------------------------------- activity (finished-workout summaries)
@@ -153,12 +243,12 @@ export async function deleteActivity(env: Env, userId: string, key: string): Pro
   await env.DB.prepare("DELETE FROM activity WHERE user_id = ? AND key = ?").bind(userId, key).run();
 }
 
-/** The user's own and their partners' summaries, newest first. */
+/** Your own and your crew's summaries, newest first. */
 export async function feed(env: Env, userId: string): Promise<Array<Record<string, unknown>>> {
-  const ids = [userId, ...(await partnersOf(env, userId)).map((p) => p.id)];
+  const ids = [userId, ...(await crewMateIds(env, userId))];
   const since = Date.now() - FEED_DAYS * 86_400_000;
   const rows = await env.DB.prepare(
-    `SELECT user_id, data FROM activity WHERE user_id IN (${ids.map(() => "?").join(",")}) AND started_at > ? ORDER BY started_at DESC LIMIT 400`,
+    `SELECT user_id, data FROM activity WHERE user_id IN (${ids.map(() => "?").join(",")}) AND started_at > ? ORDER BY started_at DESC LIMIT 600`,
   )
     .bind(...ids, since)
     .all<{ user_id: string; data: string }>();
@@ -180,14 +270,13 @@ export function cleanSync(raw: Record<string, unknown>): { split: string; days: 
   return { split: raw.split, days: (days as number[]).sort((x, y) => x - y), anchor: raw.anchor };
 }
 
-export async function setSync(env: Env, userId: string, partnerId: string, sync: { split: string; days: number[]; anchor: string } | null): Promise<boolean> {
-  const [a, b] = pair(userId, partnerId);
-  const r = await env.DB.prepare(
-    "UPDATE partners SET sync_split = ?, sync_days = ?, sync_anchor = ?, sync_by = ?, sync_updated_at = ? WHERE user_a = ? AND user_b = ?",
-  )
-    .bind(sync?.split ?? null, sync ? sync.days.join(",") : null, sync?.anchor ?? null, userId, Date.now(), a, b)
+export async function setSync(env: Env, userId: string, sync: { split: string; days: number[]; anchor: string } | null): Promise<boolean> {
+  const crewId = await crewIdOf(env, userId);
+  if (!crewId) return false;
+  await env.DB.prepare("UPDATE crews SET sync_split = ?, sync_days = ?, sync_anchor = ?, sync_by = ?, sync_updated_at = ? WHERE id = ?")
+    .bind(sync?.split ?? null, sync ? sync.days.join(",") : null, sync?.anchor ?? null, userId, Date.now(), crewId)
     .run();
-  return r.meta.changes === 1;
+  return true;
 }
 
 // ---------------------------------------------------------------- fair fight scores
@@ -219,11 +308,11 @@ export async function putScore(env: Env, userId: string, s: Omit<ScoreRow, "user
     .run();
 }
 
-/** Your and your partner's scores for the last few months. */
+/** Your and your crew's scores for the last few months. */
 export async function scores(env: Env, userId: string): Promise<ScoreRow[]> {
-  const ids = [userId, ...(await partnersOf(env, userId)).map((p) => p.id)];
+  const ids = [userId, ...(await crewMateIds(env, userId))];
   const rows = await env.DB.prepare(
-    `SELECT user_id, period, pct, lifts, sessions FROM fair_scores WHERE user_id IN (${ids.map(() => "?").join(",")}) ORDER BY period DESC LIMIT 24`,
+    `SELECT user_id, period, pct, lifts, sessions FROM fair_scores WHERE user_id IN (${ids.map(() => "?").join(",")}) ORDER BY period DESC LIMIT 72`,
   )
     .bind(...ids)
     .all<{ user_id: string; period: string; pct: number | null; lifts: number; sessions: number }>();
