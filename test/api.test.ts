@@ -335,6 +335,7 @@ test("every private route rejects requests without a valid sign-in", async () =>
     ["PUT", "/v1/activity", { startedAt: 1_790_000_000_000 }], ["DELETE", "/v1/activity/1790000000000"], ["GET", "/v1/feed"],
     ["POST", "/v1/live", {}], ["GET", "/v1/live/current"], ["GET", `/v1/live/${uuid}/ws`], ["POST", `/v1/live/${uuid}/end`, {}],
     ["GET", "/v1/pro"], ["POST", "/v1/pro/google", { purchaseToken: "token-a-1234567890" }],
+    ["PUT", `/v1/partners/${uuid}/sync`, { split: null }], ["PUT", "/v1/scores", { period: "2026-11", pct: 1, lifts: 1, sessions: 1 }],
   ];
   for (const [m, p, body] of routes) {
     for (const token of [undefined, "x".repeat(43), "not a token!"]) {
@@ -361,7 +362,7 @@ test("random input never crashes the server", async () => {
       case 5: return Array.from({ length: Math.floor(rnd() * 5) }, () => junk(depth + 1));
       default: {
         const o: Record<string, unknown> = {};
-        for (const k of ["idToken", "code", "weeklyGoal", "startedAt", "plan", "title", "exercises", "records", "purchaseToken", "device", "name", "sets"]) {
+        for (const k of ["idToken", "code", "weeklyGoal", "startedAt", "plan", "title", "exercises", "records", "purchaseToken", "device", "name", "sets", "split", "days", "anchor", "period", "pct", "lifts", "sessions"]) {
           if (rnd() > 0.5) o[k] = junk(depth + 1);
         }
         return o;
@@ -369,9 +370,10 @@ test("random input never crashes the server", async () => {
     }
   };
   const posts = ["/v1/auth/google", "/v1/auth/apple", "/v1/partners/accept", "/v1/live", "/v1/pro/google"];
+  const puts = ["/v1/activity", "/v1/scores", "/v1/partners/00000000-0000-4000-8000-000000000000/goal", "/v1/partners/00000000-0000-4000-8000-000000000000/sync"];
   for (let i = 0; i < 300; i++) {
-    const path = pick([...posts, "/v1/activity", "/v1/partners/00000000-0000-4000-8000-000000000000/goal"]);
-    const method = path === "/v1/activity" || path.endsWith("/goal") ? "PUT" : "POST";
+    const path = pick([...posts, ...puts]);
+    const method = puts.includes(path) ? "PUT" : "POST";
     const r = await call(method, path, { token, body: junk() });
     assert.ok(r.status < 500, `${method} ${path} -> ${r.status}`);
   }
@@ -407,4 +409,58 @@ test("sessions: capped at 20 per account; nightly clean-up removes expired data"
   assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").bind(me).first<{ n: number }>())?.n, 0);
   assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM partner_invites WHERE code = 'OLDCODE2'").first<{ n: number }>())?.n, 0);
   assert.equal((await call("GET", "/v1/me", { token: last })).status, 401, "expired sign-in no longer works");
+});
+
+test("synced program and fair-fight scores between partners", async () => {
+  const signIn = async (sub_: string, name: string) =>
+    (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign({ ...claims(sub_), name }) } })).json()) as { token: string; user: { id: string } };
+  const a = await signIn("sync-a", "Seemant");
+  const b = await signIn("sync-b", "Priya");
+  const c = await signIn("sync-c", "Other");
+  const score = { period: "2026-11", pct: 4.83, lifts: 6, sessions: 12 };
+
+  // Not linked yet: scores aren't kept, sync can't be set.
+  assert.equal(((await (await call("PUT", "/v1/scores", { token: a.token, body: score })).json()) as { stored: boolean }).stored, false);
+  assert.equal((await call("PUT", `/v1/partners/${b.user.id}/sync`, { token: a.token, body: { split: "UPPER_LOWER", days: [1, 3, 5], anchor: "2026-11-23" } })).status, 404);
+
+  const inv = (await (await call("POST", "/v1/partners/invite", { token: a.token })).json()) as { code: string };
+  assert.equal((await call("POST", "/v1/partners/accept", { token: b.token, body: { code: inv.code } })).status, 200);
+
+  // Sync settings: validated, visible to both
+  const bad = [
+    { split: "BRO_SPLIT", days: [1], anchor: "2026-11-23" },
+    { split: "UPPER_LOWER", days: [], anchor: "2026-11-23" },
+    { split: "UPPER_LOWER", days: [0, 8], anchor: "2026-11-23" },
+    { split: "UPPER_LOWER", days: [1.5], anchor: "2026-11-23" },
+    { split: "UPPER_LOWER", days: [1, 3], anchor: "2026-11-24" },   // not a Monday
+    { split: "UPPER_LOWER", days: [1, 3], anchor: "23/11/2026" },
+    {},
+  ];
+  for (const body of bad) assert.equal((await call("PUT", `/v1/partners/${b.user.id}/sync`, { token: a.token, body })).status, 400, JSON.stringify(body));
+  let r = await call("PUT", `/v1/partners/${b.user.id}/sync`, { token: a.token, body: { split: "UPPER_LOWER", days: [5, 1, 3, 3], anchor: "2026-11-23" } });
+  assert.equal(r.status, 200);
+  const pb = ((await (await call("GET", "/v1/partners", { token: b.token })).json()) as { partners: { sync: { split: string; days: number[]; anchor: string; by: string } }[] }).partners[0];
+  assert.deepEqual([pb.sync.split, pb.sync.days, pb.sync.anchor, pb.sync.by], ["UPPER_LOWER", [1, 3, 5], "2026-11-23", a.user.id]);
+  assert.equal((await call("PUT", `/v1/partners/${a.user.id}/sync`, { token: c.token, body: { split: null } })).status, 404, "not your partner");
+
+  // Scores: cleaned, both see both, outsiders see nothing
+  for (const body of [{ ...score, period: "2026-13" }, { ...score, pct: 99 }, { ...score, lifts: -1 }, { ...score, sessions: 1.5 }, { period: "2026-11" }]) {
+    assert.equal((await call("PUT", "/v1/scores", { token: a.token, body })).status, 400, JSON.stringify(body));
+  }
+  assert.equal(((await (await call("PUT", "/v1/scores", { token: a.token, body: score })).json()) as { stored: boolean }).stored, true);
+  assert.equal((await call("PUT", "/v1/scores", { token: b.token, body: { period: "2026-11", pct: null, lifts: 0, sessions: 2 } })).status, 200);
+  assert.equal((await call("PUT", "/v1/scores", { token: a.token, body: { ...score, pct: 5.1 } })).status, 200, "updates the month");
+  const fb = ((await (await call("GET", "/v1/feed", { token: b.token })).json()) as { scores: { userId: string; pct: number | null }[] }).scores;
+  assert.equal(fb.length, 2);
+  assert.equal(fb.find((x) => x.userId === a.user.id)?.pct, 5.1);
+  assert.equal(fb.find((x) => x.userId === b.user.id)?.pct, null);
+  assert.equal(((await (await call("GET", "/v1/feed", { token: c.token })).json()) as { scores: unknown[] }).scores.length, 0);
+
+  // Turn sync off; unlinking removes scores
+  assert.equal((await call("PUT", `/v1/partners/${a.user.id}/sync`, { token: b.token, body: { split: null } })).status, 200);
+  const pa = ((await (await call("GET", "/v1/partners", { token: a.token })).json()) as { partners: { sync: unknown }[] }).partners[0];
+  assert.equal(pa.sync, null);
+  assert.equal((await call("DELETE", `/v1/partners/${b.user.id}`, { token: a.token })).status, 200);
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM fair_scores WHERE user_id IN (?, ?)").bind(a.user.id, b.user.id).first<{ n: number }>();
+  assert.equal(left?.n, 0);
 });

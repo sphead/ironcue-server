@@ -4,12 +4,24 @@ const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
 const INVITE_HOURS = 24;
 const FEED_DAYS = 120;
 
+export interface PairSync {
+  split: string;
+  days: number[];
+  anchor: string;
+  by: string | null;
+  updatedAt: number | null;
+}
+
 export interface Partner {
   id: string;
   name: string;
   since: number;
   weeklyGoal: number;
+  /** Synced program (null = off). */
+  sync: PairSync | null;
 }
+
+export const SPLITS = new Set(["FULL_BODY", "UPPER_LOWER", "PUSH_PULL_LEGS"]);
 
 const pair = (a: string, b: string): [string, string] => (a < b ? [a, b] : [b, a]);
 
@@ -26,13 +38,26 @@ export function normalizeCode(raw: unknown): string | null {
 
 export async function partnersOf(env: Env, userId: string): Promise<Partner[]> {
   const rows = await env.DB.prepare(
-    `SELECT u.id, u.display_name AS name, p.created_at AS since, p.weekly_goal AS goal
+    `SELECT u.id, u.display_name AS name, p.created_at AS since, p.weekly_goal AS goal,
+            p.sync_split, p.sync_days, p.sync_anchor, p.sync_by, p.sync_updated_at
        FROM partners p JOIN users u ON u.id = CASE WHEN p.user_a = ?1 THEN p.user_b ELSE p.user_a END
       WHERE (p.user_a = ?1 OR p.user_b = ?1) AND u.deleted_at IS NULL`,
   )
     .bind(userId)
-    .all<{ id: string; name: string; since: number; goal: number }>();
-  return rows.results.map((r) => ({ id: r.id, name: r.name || "Partner", since: r.since, weeklyGoal: r.goal }));
+    .all<{
+      id: string; name: string; since: number; goal: number;
+      sync_split: string | null; sync_days: string | null; sync_anchor: string | null; sync_by: string | null; sync_updated_at: number | null;
+    }>();
+  return rows.results.map((r) => ({
+    id: r.id,
+    name: r.name || "Partner",
+    since: r.since,
+    weeklyGoal: r.goal,
+    sync:
+      r.sync_split && r.sync_days && r.sync_anchor
+        ? { split: r.sync_split, days: r.sync_days.split(",").map(Number), anchor: r.sync_anchor, by: r.sync_by, updatedAt: r.sync_updated_at }
+        : null,
+  }));
 }
 
 export async function isPartner(env: Env, a: string, b: string): Promise<boolean> {
@@ -73,8 +98,9 @@ export async function acceptInvite(env: Env, userId: string, code: string): Prom
 export async function unlink(env: Env, userId: string, partnerId: string): Promise<boolean> {
   const [a, b] = pair(userId, partnerId);
   const r = await env.DB.prepare("DELETE FROM partners WHERE user_a = ? AND user_b = ?").bind(a, b).run();
-  // Shared summaries only exist for the partner to see: remove both people's.
+  // Shared summaries and scores only exist for the partner to see: remove both people's.
   await env.DB.prepare("DELETE FROM activity WHERE user_id IN (?, ?)").bind(a, b).run();
+  await env.DB.prepare("DELETE FROM fair_scores WHERE user_id IN (?, ?)").bind(a, b).run();
   await env.DB.prepare("UPDATE live_sessions SET ended_at = ? WHERE ended_at IS NULL AND ((host_id = ? AND guest_id = ?) OR (host_id = ? AND guest_id = ?))")
     .bind(Date.now(), userId, partnerId, partnerId, userId)
     .run();
@@ -137,4 +163,69 @@ export async function feed(env: Env, userId: string): Promise<Array<Record<strin
     .bind(...ids, since)
     .all<{ user_id: string; data: string }>();
   return rows.results.map((r) => ({ userId: r.user_id, ...JSON.parse(r.data) }));
+}
+
+// ---------------------------------------------------------------- synced program
+
+/** Validated sync settings, or null for "turn sync off". undefined = invalid input. */
+export function cleanSync(raw: Record<string, unknown>): { split: string; days: number[]; anchor: string } | null | undefined {
+  if (raw.split === null) return null;
+  if (typeof raw.split !== "string" || !SPLITS.has(raw.split)) return undefined;
+  if (!Array.isArray(raw.days) || raw.days.length < 1 || raw.days.length > 7) return undefined;
+  const days = [...new Set(raw.days)];
+  if (!days.every((d) => Number.isInteger(d) && (d as number) >= 1 && (d as number) <= 7)) return undefined;
+  if (typeof raw.anchor !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(raw.anchor)) return undefined;
+  const a = new Date(`${raw.anchor}T12:00:00Z`);
+  if (Number.isNaN(a.getTime()) || a.getUTCDay() !== 1) return undefined; // must be a Monday
+  return { split: raw.split, days: (days as number[]).sort((x, y) => x - y), anchor: raw.anchor };
+}
+
+export async function setSync(env: Env, userId: string, partnerId: string, sync: { split: string; days: number[]; anchor: string } | null): Promise<boolean> {
+  const [a, b] = pair(userId, partnerId);
+  const r = await env.DB.prepare(
+    "UPDATE partners SET sync_split = ?, sync_days = ?, sync_anchor = ?, sync_by = ?, sync_updated_at = ? WHERE user_a = ? AND user_b = ?",
+  )
+    .bind(sync?.split ?? null, sync ? sync.days.join(",") : null, sync?.anchor ?? null, userId, Date.now(), a, b)
+    .run();
+  return r.meta.changes === 1;
+}
+
+// ---------------------------------------------------------------- fair fight scores
+
+export interface ScoreRow {
+  userId: string;
+  period: string;
+  pct: number | null;
+  lifts: number;
+  sessions: number;
+}
+
+export function cleanScore(raw: Record<string, unknown>): Omit<ScoreRow, "userId"> | null {
+  if (typeof raw.period !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(raw.period)) return null;
+  const pct = raw.pct;
+  if (!(pct === null || (typeof pct === "number" && Number.isFinite(pct) && pct >= -50 && pct <= 50))) return null;
+  const lifts = raw.lifts, sessions = raw.sessions;
+  if (typeof lifts !== "number" || !Number.isInteger(lifts) || lifts < 0 || lifts > 500) return null;
+  if (typeof sessions !== "number" || !Number.isInteger(sessions) || sessions < 0 || sessions > 200) return null;
+  return { period: raw.period, pct: pct === null ? null : Math.round((pct as number) * 10) / 10, lifts, sessions };
+}
+
+export async function putScore(env: Env, userId: string, s: Omit<ScoreRow, "userId">): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO fair_scores (user_id, period, pct, lifts, sessions, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, period) DO UPDATE SET pct = excluded.pct, lifts = excluded.lifts, sessions = excluded.sessions, updated_at = excluded.updated_at`,
+  )
+    .bind(userId, s.period, s.pct, s.lifts, s.sessions, Date.now())
+    .run();
+}
+
+/** Your and your partner's scores for the last few months. */
+export async function scores(env: Env, userId: string): Promise<ScoreRow[]> {
+  const ids = [userId, ...(await partnersOf(env, userId)).map((p) => p.id)];
+  const rows = await env.DB.prepare(
+    `SELECT user_id, period, pct, lifts, sessions FROM fair_scores WHERE user_id IN (${ids.map(() => "?").join(",")}) ORDER BY period DESC LIMIT 24`,
+  )
+    .bind(...ids)
+    .all<{ user_id: string; period: string; pct: number | null; lifts: number; sessions: number }>();
+  return rows.results.map((r) => ({ userId: r.user_id, period: r.period, pct: r.pct, lifts: r.lifts, sessions: r.sessions }));
 }

@@ -3,7 +3,7 @@ import { within, type Limiter } from "./limits.ts";
 import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
-import { acceptInvite, cleanSummary, createInvite, deleteActivity, feed, isPartner, normalizeCode, partnersOf, putActivity, setWeeklyGoal, unlink } from "./partners.ts";
+import { acceptInvite, cleanScore, cleanSummary, cleanSync, putScore, scores, setSync, createInvite, deleteActivity, feed, isPartner, normalizeCode, partnersOf, putActivity, setWeeklyGoal, unlink } from "./partners.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
@@ -77,8 +77,8 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
 
   const live = /^\/v1\/live\/([0-9a-f-]{36})\/(ws|end)$/.exec(url.pathname);
   if (live) return liveRoute(request, env, live[1], live[2] as "ws" | "end");
-  const partnerPath = /^\/v1\/partners\/([0-9a-f-]{36})(\/goal)?$/.exec(url.pathname);
-  if (partnerPath) return partnerRoute(request, env, partnerPath[1], !!partnerPath[2]);
+  const partnerPath = /^\/v1\/partners\/([0-9a-f-]{36})(\/goal|\/sync)?$/.exec(url.pathname);
+  if (partnerPath) return partnerRoute(request, env, partnerPath[1], partnerPath[2] ?? "");
   const activityPath = /^\/v1\/activity\/(\d{13})$/.exec(url.pathname);
   if (activityPath && request.method === "DELETE") {
     const auth = await authenticate(env, request);
@@ -227,7 +227,20 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     case "GET /v1/feed": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
-      return json({ items: await feed(env, auth.user.id) });
+      return json({ items: await feed(env, auth.user.id), scores: await scores(env, auth.user.id) });
+    }
+
+    // Fair fight: your own monthly improvement score (worked out on your phone from your full history).
+    case "PUT /v1/scores": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `score:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const s = body && cleanScore(body);
+      if (!s) return err("bad_request", 400);
+      if ((await partnersOf(env, auth.user.id)).length === 0) return json({ ok: true, stored: false });
+      await putScore(env, auth.user.id, s);
+      return json({ ok: true, stored: true });
     }
 
     // ---- train together (live)
@@ -323,10 +336,17 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
   ]);
 }
 
-async function partnerRoute(request: Request, env: Env, partnerId: string, goal: boolean): Promise<Response> {
+async function partnerRoute(request: Request, env: Env, partnerId: string, sub: string): Promise<Response> {
   const auth = await authenticate(env, request);
   if (!auth) return err("unauthorized", 401);
-  if (!goal && request.method === "DELETE") {
+  const goal = sub === "/goal";
+  if (sub === "/sync" && request.method === "PUT") {
+    const body = await readJson(request);
+    const sync = body ? cleanSync(body) : undefined;
+    if (sync === undefined) return err("bad_request", 400);
+    return (await setSync(env, auth.user.id, partnerId, sync)) ? json({ ok: true, sync }) : err("not_found", 404);
+  }
+  if (sub === "" && request.method === "DELETE") {
     return (await unlink(env, auth.user.id, partnerId)) ? json({ ok: true }) : err("not_found", 404);
   }
   if (goal && request.method === "PUT") {

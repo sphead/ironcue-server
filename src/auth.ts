@@ -90,6 +90,7 @@ export async function deleteAccount(env: Env, userId: string): Promise<void> {
     env.DB.prepare("DELETE FROM entitlements WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM live_sessions WHERE host_id = ? OR guest_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM fair_scores WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM partners WHERE user_a = ? OR user_b = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM partner_invites WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId),
