@@ -10,6 +10,11 @@ test("live events are validated and trimmed", () => {
   assert.deepEqual(cleanEvent({ type: "rest", seconds: 90 }), { type: "rest", seconds: 90 });
   assert.deepEqual(cleanEvent({ type: "cheer", emoji: "🔥" }), { type: "cheer", emoji: "🔥" });
   assert.equal(cleanEvent({ type: "cheer", emoji: "<script>" }), null);
+  const to = "00000000-0000-4000-8000-000000000001";
+  assert.deepEqual(cleanEvent({ type: "cheer", emoji: "🎉", to, exercise: "Bench press", set: 3, x: 1 }), { type: "cheer", emoji: "🎉", to, exercise: "Bench press", set: 3 });
+  assert.deepEqual(cleanEvent({ type: "cheer", emoji: "❤️", to, exercise: "Squat" }), { type: "cheer", emoji: "❤️", to, exercise: "Squat" });
+  assert.deepEqual(cleanEvent({ type: "cheer", emoji: "🔥", to: "not-a-user", exercise: "Squat", set: 1 }), { type: "cheer", emoji: "🔥" }, "bad target dropped");
+  assert.deepEqual(cleanEvent({ type: "cheer", emoji: "🔥", exercise: "Squat", set: 1 }), { type: "cheer", emoji: "🔥" }, "exercise only with a target");
   assert.equal(cleanEvent({ type: "admin" }), null);
   assert.equal(cleanEvent("set"), null);
   assert.equal(cleanEvent(null), null);
