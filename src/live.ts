@@ -19,6 +19,11 @@ export class LiveSession extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    // Session ended by a member: disconnect everyone now so their apps leave too.
+    if (request.method === "POST" && new URL(request.url).pathname.endsWith("/end")) {
+      await this.alarm();
+      return new Response(null, { status: 204 });
+    }
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
     const userId = request.headers.get("x-user-id");
     const name = request.headers.get("x-user-name") ?? "";

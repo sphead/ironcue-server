@@ -419,6 +419,12 @@ async function liveRoute(request: Request, env: Env, id: string, action: "ws" | 
   if (action === "end") {
     if (request.method !== "POST") return err("not_found", 404);
     await env.DB.prepare("UPDATE crew_live SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(Date.now(), id).run();
+    try {
+      const stub = env.LIVE.get(env.LIVE.idFromName(id));
+      await stub.fetch(new Request(`https://live/${id}/end`, { method: "POST" }));
+    } catch {
+      /* the session closes on its own timer anyway */
+    }
     return json({ ok: true });
   }
   if (request.method !== "GET") return err("not_found", 404);
