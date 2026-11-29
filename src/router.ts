@@ -3,7 +3,7 @@ import { within, type Limiter } from "./limits.ts";
 import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
-import { cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
+import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
@@ -260,6 +260,17 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (sync === undefined) return err("bad_request", 400);
       if (!(await inCrew(env, auth.user.id))) return err("not_found", 404);
       return (await setSync(env, auth.user.id, sync)) ? json({ ok: true, sync }) : err("not_found", 404);
+    }
+
+    case "PUT /v1/crew/program": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const p = body ? cleanCrewProgram(body) : undefined;
+      if (p === undefined) return err("bad_request", 400);
+      if (!(await inCrew(env, auth.user.id))) return err("not_found", 404);
+      const r = await setCrewProgram(env, auth.user.id, p);
+      return r === false ? err("not_found", 404) : json({ ok: true, program: r });
     }
 
     // Finished-workout summaries shared with partners.

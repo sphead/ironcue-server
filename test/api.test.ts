@@ -517,6 +517,22 @@ test("synced program and fair-fight scores in a crew", async () => {
   assert.deepEqual([pb.sync!.split, pb.sync!.days, pb.sync!.anchor, pb.sync!.by], ["UPPER_LOWER", [1, 3, 5], "2026-11-23", a.user.id]);
   assert.equal((await call("PUT", "/v1/crew/sync", { token: c.token, body: { split: null } })).status, 404, "not in a crew");
 
+  // Follow a program together: validated, both see it, it turns the synced split off
+  for (const body of [{ programId: "Push Pull!", daysPerWeek: 3 }, { programId: "push_pull_legs", daysPerWeek: 0 }, { programId: "x", daysPerWeek: 3 }, {}]) {
+    assert.equal((await call("PUT", "/v1/crew/program", { token: b.token, body })).status, 400, JSON.stringify(body));
+  }
+  const cp = await call("PUT", "/v1/crew/program", { token: b.token, body: { programId: "first_steps", daysPerWeek: 3 } });
+  assert.equal(cp.status, 200);
+  const pa = (await crewOf(a.token))!;
+  assert.equal(pa.program!.id, "first_steps");
+  assert.equal(pa.program!.daysPerWeek, 3);
+  assert.equal(pa.program!.by, b.user.id);
+  assert.ok(pa.program!.startedAt > 0);
+  assert.equal(pa.sync, null);
+  assert.equal((await call("PUT", "/v1/crew/program", { token: c.token, body: { programId: null } })).status, 404, "not in a crew");
+  assert.equal((await call("PUT", "/v1/crew/program", { token: a.token, body: { programId: null } })).status, 200);
+  assert.equal((await crewOf(b.token))!.program, null);
+
   // Scores: cleaned, both see both, outsiders see nothing
   for (const body of [{ ...score, period: "2026-13" }, { ...score, pct: 99 }, { ...score, lifts: -1 }, { ...score, sessions: 1.5 }, { period: "2026-11" }]) {
     assert.equal((await call("PUT", "/v1/scores", { token: a.token, body })).status, 400, JSON.stringify(body));

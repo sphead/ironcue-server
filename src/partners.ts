@@ -28,9 +28,18 @@ export interface Crew {
   weeklyGoal: number;
   /** Synced program (null = off). */
   sync: CrewSync | null;
+  /** The Ironcue program the crew follows together (null = none). */
+  program: CrewProgram | null;
   /** Everyone, you included, oldest member first. */
   members: Member[];
   maxMembers: number;
+}
+
+export interface CrewProgram {
+  id: string;
+  daysPerWeek: number;
+  startedAt: number;
+  by: string | null;
 }
 
 export const SPLITS = new Set(["FULL_BODY", "UPPER_LOWER", "PUSH_PULL_LEGS"]);
@@ -65,13 +74,15 @@ export async function crewMateIds(env: Env, userId: string): Promise<string[]> {
 
 export async function crewOf(env: Env, userId: string, isPro: ProCheck): Promise<Crew | null> {
   const c = await env.DB.prepare(
-    `SELECT c.id, c.owner_id, c.created_at, c.weekly_goal, c.sync_split, c.sync_days, c.sync_anchor, c.sync_by, c.sync_updated_at
+    `SELECT c.id, c.owner_id, c.created_at, c.weekly_goal, c.sync_split, c.sync_days, c.sync_anchor, c.sync_by, c.sync_updated_at,
+            c.program_id, c.program_days, c.program_started_at, c.program_by
        FROM crews c JOIN crew_members m ON m.crew_id = c.id WHERE m.user_id = ?`,
   )
     .bind(userId)
     .first<{
       id: string; owner_id: string; created_at: number; weekly_goal: number;
       sync_split: string | null; sync_days: string | null; sync_anchor: string | null; sync_by: string | null; sync_updated_at: number | null;
+      program_id: string | null; program_days: number | null; program_started_at: number | null; program_by: string | null;
     }>();
   if (!c) return null;
   const members = await env.DB.prepare(
@@ -88,6 +99,10 @@ export async function crewOf(env: Env, userId: string, isPro: ProCheck): Promise
     sync:
       c.sync_split && c.sync_days && c.sync_anchor
         ? { split: c.sync_split, days: c.sync_days.split(",").map(Number), anchor: c.sync_anchor, by: c.sync_by, updatedAt: c.sync_updated_at }
+        : null,
+    program:
+      c.program_id && c.program_days && c.program_started_at
+        ? { id: c.program_id, daysPerWeek: c.program_days, startedAt: c.program_started_at, by: c.program_by }
         : null,
     members: members.results.map((m) => ({ id: m.id, name: m.name || "Member", since: m.since })),
     maxMembers: (await isPro(c.owner_id)) ? PRO_CREW : FREE_CREW,
@@ -277,6 +292,31 @@ export async function setSync(env: Env, userId: string, sync: { split: string; d
     .bind(sync?.split ?? null, sync ? sync.days.join(",") : null, sync?.anchor ?? null, userId, Date.now(), crewId)
     .run();
   return true;
+}
+
+// ---------------------------------------------------------------- follow a program together
+
+/** Validated crew program, null for "stop", undefined = invalid input. */
+export function cleanCrewProgram(raw: Record<string, unknown>): { id: string; daysPerWeek: number } | null | undefined {
+  if (raw.programId === null) return null;
+  if (typeof raw.programId !== "string" || !/^[a-z0-9_]{2,40}$/.test(raw.programId)) return undefined;
+  const d = raw.daysPerWeek;
+  if (typeof d !== "number" || !Number.isInteger(d) || d < 1 || d > 7) return undefined;
+  return { id: raw.programId, daysPerWeek: d };
+}
+
+/** Sets the crew's program (everyone starts at week 1 now). Turns the older synced split off. */
+export async function setCrewProgram(env: Env, userId: string, p: { id: string; daysPerWeek: number } | null): Promise<CrewProgram | null | false> {
+  const crewId = await crewIdOf(env, userId);
+  if (!crewId) return false;
+  const at = Date.now();
+  await env.DB.prepare(
+    `UPDATE crews SET program_id = ?, program_days = ?, program_started_at = ?, program_by = ?,
+            sync_split = NULL, sync_days = NULL, sync_anchor = NULL WHERE id = ?`,
+  )
+    .bind(p?.id ?? null, p?.daysPerWeek ?? null, p ? at : null, p ? userId : null, crewId)
+    .run();
+  return p ? { id: p.id, daysPerWeek: p.daysPerWeek, startedAt: at, by: userId } : null;
 }
 
 // ---------------------------------------------------------------- fair fight scores
