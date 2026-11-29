@@ -61,7 +61,10 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
   }
 }
 
-const publicUser = (u: User) => ({ id: u.id, name: u.display_name, email: u.email, createdAt: u.created_at });
+const publicUser = (u: User) => ({
+  id: u.id, name: u.display_name, email: u.email, createdAt: u.created_at,
+  termsVersion: u.terms_version, termsAcceptedAt: u.terms_accepted_at,
+});
 
 export async function handle(request: Request, env: Env, deps: Partial<Deps> = {}): Promise<Response> {
   const keys = deps.googleKeys ?? googleKeys;
@@ -145,6 +148,18 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     case "GET /v1/me": {
       const auth = await authenticate(env, request);
       return auth ? json({ user: publicUser(auth.user) }) : err("unauthorized", 401);
+    }
+
+    // Records that this account accepted a version of the terms (e.g. "2026-12-05"). The time is the server's.
+    case "PUT /v1/me/terms": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const version = body?.version;
+      if (typeof version !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(version)) return err("bad_request", 400);
+      const at = Date.now();
+      await env.DB.prepare("UPDATE users SET terms_version = ?, terms_accepted_at = ? WHERE id = ?").bind(version, at, auth.user.id).run();
+      return json({ user: publicUser({ ...auth.user, terms_version: version, terms_accepted_at: at }) });
     }
 
     case "POST /v1/auth/signout": {

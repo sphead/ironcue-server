@@ -178,6 +178,24 @@ const makePro = (userId: string) =>
      VALUES ('google', ?1, ?1, ?2, 'ironcue_pro', 'SUBSCRIPTION_STATE_ACTIVE', ?3, 1, 1, ?4, ?4)`,
   ).bind(`tok-${userId}`, userId, Date.now() + 30 * 86_400_000, Date.now()).run();
 
+test("terms acceptance is kept with the account", async () => {
+  const first = await signInAs("terms-1", "T");
+  const u0 = (first as unknown as { user: { termsVersion: string | null } }).user;
+  assert.equal(u0.termsVersion, null);
+  assert.equal((await call("PUT", "/v1/me/terms", { body: { version: "2026-12-05" } })).status, 401);
+  assert.equal((await call("PUT", "/v1/me/terms", { token: first.token, body: { version: "soon" } })).status, 400);
+  const r = await call("PUT", "/v1/me/terms", { token: first.token, body: { version: "2026-12-05" } });
+  assert.equal(r.status, 200);
+  // Signing in again (a reinstall) returns the accepted version.
+  const again = (await (await call("POST", "/v1/auth/google", { body: { idToken: await sign({ ...claims("terms-1"), name: "T" }) } })).json()) as {
+    user: { termsVersion: string; termsAcceptedAt: number };
+  };
+  assert.equal(again.user.termsVersion, "2026-12-05");
+  assert.ok(again.user.termsAcceptedAt > 0);
+  const me = (await (await call("GET", "/v1/me", { token: first.token })).json()) as { user: { termsVersion: string } };
+  assert.equal(me.user.termsVersion, "2026-12-05");
+});
+
 test("crew: invite link, join, feed, goal, live, leave", async () => {
   const a = await signInAs("pa", "Seemant");
   const b = await signInAs("pb", "Priya");

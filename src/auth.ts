@@ -19,6 +19,8 @@ export interface User {
   display_name: string;
   email: string | null;
   created_at: number;
+  terms_version: string | null;
+  terms_accepted_at: number | null;
 }
 
 /** Finds the account linked to this provider identity, or creates one. */
@@ -31,7 +33,7 @@ export async function upsertUser(
 ): Promise<{ user: User; created: boolean }> {
   const now = Date.now();
   const existing = await env.DB.prepare(
-    "SELECT u.id, u.display_name, u.email, u.created_at FROM identities i JOIN users u ON u.id = i.user_id WHERE i.provider = ? AND i.subject = ? AND u.deleted_at IS NULL",
+    "SELECT u.id, u.display_name, u.email, u.created_at, u.terms_version, u.terms_accepted_at FROM identities i JOIN users u ON u.id = i.user_id WHERE i.provider = ? AND i.subject = ? AND u.deleted_at IS NULL",
   )
     .bind(provider, subject)
     .first<User>();
@@ -48,7 +50,7 @@ export async function upsertUser(
     env.DB.prepare("INSERT INTO users (id, display_name, email, created_at) VALUES (?, ?, ?, ?)").bind(id, name, email, now),
     env.DB.prepare("INSERT INTO identities (provider, subject, user_id, created_at) VALUES (?, ?, ?, ?)").bind(provider, subject, id, now),
   ]);
-  return { user: { id, display_name: name, email, created_at: now }, created: true };
+  return { user: { id, display_name: name, email, created_at: now, terms_version: null, terms_accepted_at: null }, created: true };
 }
 
 export async function createSession(env: Env, userId: string, device: string): Promise<{ token: string; expiresAt: number }> {
@@ -73,7 +75,7 @@ export async function authenticate(env: Env, request: Request): Promise<{ user: 
   if (!m) return null;
   const tokenHash = await sha256Hex(m[1]);
   const user = await env.DB.prepare(
-    "SELECT u.id, u.display_name, u.email, u.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL",
+    "SELECT u.id, u.display_name, u.email, u.created_at, u.terms_version, u.terms_accepted_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL",
   )
     .bind(tokenHash, Date.now())
     .first<User>();
