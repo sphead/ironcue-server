@@ -553,3 +553,36 @@ test("synced program and fair-fight scores in a crew", async () => {
   const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM fair_scores WHERE user_id IN (?, ?)").bind(a.user.id, b.user.id).first<{ n: number }>();
   assert.equal(left?.n, 0);
 });
+
+test("usage pings, crashes, forget and the private numbers page", async () => {
+  const id = "0123456789abcdef0123456789abcdef";
+  const post = (path: string, body: unknown) =>
+    handle(new Request(`https://api.ironcue.app${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), env, { googleKeys: keys, appleKeys: keys, play: null });
+  assert.equal((await post("/v1/t/ping", { install: "nope", platform: "android" })).status, 400);
+  assert.equal((await post("/v1/t/ping", { install: id, platform: "windows" })).status, 400);
+  assert.equal((await post("/v1/t/ping", { install: id, platform: "android", version: "1.0 (67)" })).status, 200);
+  assert.equal((await post("/v1/t/ping", { install: id, platform: "android", workouts: 1 })).status, 200);
+  const day = await env.DB.prepare("SELECT workouts FROM install_days WHERE install = ?").bind(id).first<{ workouts: number }>();
+  assert.equal(day?.workouts, 1);
+  assert.equal((await post("/v1/t/crash", { install: id, platform: "android", message: "NullPointerException", stack: "at a.b(C.kt:1)" })).status, 200);
+  assert.equal((await post("/v1/t/crash", { install: id, platform: "android" })).status, 400);
+
+  const get = (q: string, e: Env) => handle(new Request(`https://api.ironcue.app/v1/admin/stats${q}`), e, { googleKeys: keys, appleKeys: keys, play: null });
+  assert.equal((await get("?key=x", env)).status, 404); // no key configured: the page doesn't exist
+  const e2 = { ...env, STATS_KEY: "k".repeat(30) };
+  assert.equal((await get("?key=wrong", e2)).status, 404);
+  const page = await get(`?key=${"k".repeat(30)}`, e2);
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.ok(html.includes("Ironcue numbers") && html.includes("NullPointerException"));
+  const j = await handle(new Request("https://api.ironcue.app/v1/admin/stats", { headers: { authorization: `Bearer ${"k".repeat(30)}` } }), e2, { googleKeys: keys, appleKeys: keys, play: null });
+  const s = (await j.json()) as { installs: { android: number }; workouts: { last7: number }; retention: { installs: number; w4: number | null }[] };
+  assert.equal(s.installs.android, 1);
+  assert.equal(s.workouts.last7, 1);
+  assert.equal(s.retention[0].installs, 1);
+  assert.equal(s.retention[0].w4, null); // too early to tell
+
+  assert.equal((await post("/v1/t/forget", { install: id })).status, 200);
+  const left = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM installs) + (SELECT COUNT(*) FROM crashes) + (SELECT COUNT(*) FROM install_days) AS n").first<{ n: number }>();
+  assert.equal(left?.n, 0);
+});

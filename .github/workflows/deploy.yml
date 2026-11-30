@@ -75,6 +75,17 @@ jobs:
             echo "::notice::PLAY_SERVICE_ACCOUNT_JSON not set yet: Pro purchases can't be checked by the server."
           fi
 
+      - name: Key for the private numbers page
+        if: github.event_name != 'pull_request'
+        env:
+          STATS_KEY: ${{ secrets.STATS_KEY }}
+        run: |
+          if [ ${#STATS_KEY} -ge 24 ]; then
+            printf '%s' "$STATS_KEY" | npx wrangler secret put STATS_KEY
+          else
+            echo "::notice::STATS_KEY not set (24+ characters): the numbers page stays off."
+          fi
+
       - name: Smoke test
         if: github.event_name != 'pull_request'
         run: |

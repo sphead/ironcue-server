@@ -4,6 +4,7 @@ import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
+import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage } from "./telemetry.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
@@ -20,6 +21,8 @@ export interface Env {
   RL_AUTH?: Limiter;
   /** Per account: invite codes, purchases and uploads. */
   RL_SENSITIVE?: Limiter;
+  /** Key for the private numbers page (Worker secret). The page is off until it's set. */
+  STATS_KEY?: string;
 }
 
 export interface Deps {
@@ -29,7 +32,7 @@ export interface Deps {
   play?: PlayApi | null;
 }
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const JOIN_URL = "https://ironcue.app/join/?c=";
 const LIVE_HOURS = 6;
 const MAX_BODY = 16 * 1024;
@@ -380,6 +383,42 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       await deleteAccount(env, auth.user.id);
       return json({ ok: true, deleted: true });
     }
+
+    // Anonymous usage: "this install was used today" (+ workouts finished). No account, no IP stored.
+    case "POST /v1/t/ping": {
+      const body = await readJson(request);
+      return body && (await ping(env, body)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+
+    case "POST /v1/t/crash": {
+      if (!(await within(env.RL_SENSITIVE, `crash:${ip}`))) return tooMany();
+      const body = await readJson(request);
+      return body && (await crash(env, body)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+
+    // The app's "Share usage and crash reports" switch was turned off: delete what this install sent.
+    case "POST /v1/t/forget": {
+      const body = await readJson(request);
+      if (!body || typeof body.install !== "string") return err("bad_request", 400);
+      await forget(env, body.install);
+      return json({ ok: true });
+    }
+
+    // Private numbers page: /v1/admin/stats?key=… (HTML) or with "authorization: Bearer …" (JSON).
+    case "GET /v1/admin/stats": {
+      const key = env.STATS_KEY;
+      if (!key || key.length < 24) return err("not_found", 404);
+      if (!(await within(env.RL_AUTH, `stats:${ip}`))) return tooMany();
+      const given = url.searchParams.get("key") ?? (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+      if (!(await sameSecret(given, key))) return err("not_found", 404);
+      const crashMsg = url.searchParams.get("crash");
+      if (crashMsg) return json({ reports: await crashDetail(env, crashMsg) });
+      const s = await stats(env);
+      if (!url.searchParams.has("key")) return json(s);
+      return new Response(statsPage(s), {
+        headers: { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" },
+      });
+    }
   }
   return err("not_found", 404);
 }
@@ -395,6 +434,16 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
     env.DB.prepare("DELETE FROM crew_invites WHERE expires_at < ?").bind(now),
     env.DB.prepare("DELETE FROM crew_live WHERE created_at < ?").bind(now - 2 * 86_400_000),
   ]);
+  await cleanupTelemetry(env);
+}
+
+/** Compares secrets without leaking how much matched (both hashed first, so lengths don't matter). */
+async function sameSecret(a: string, b: string): Promise<boolean> {
+  const h = async (x: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(x)));
+  const [x, y] = await Promise.all([h(a), h(b)]);
+  let d = 0;
+  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
+  return d === 0;
 }
 
 /** In a crew with at least one other person. */
