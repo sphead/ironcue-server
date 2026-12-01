@@ -2,6 +2,10 @@
 // service account whose JSON key is the Worker secret PLAY_SERVICE_ACCOUNT.
 
 export const PRO_PRODUCT_ID = "ironcue_pro";
+/** One-time purchase: Pro for life (a Play "in-app product", not a subscription). */
+export const LIFETIME_PRODUCT_ID = "ironcue_pro_lifetime";
+/** Stored expiry for lifetime purchases (year 2255). */
+export const LIFETIME_EXPIRES = 9_000_000_000_000;
 
 export interface PlaySubscription {
   state: string;                      // SUBSCRIPTION_STATE_*
@@ -18,12 +22,31 @@ export interface PlayApi {
   /** null = Google doesn't know this token (invalid, or for another app). Throws if Google can't be reached. */
   getSubscription(purchaseToken: string): Promise<PlaySubscription | null>;
   acknowledge(productId: string, purchaseToken: string): Promise<void>;
+  /** A one-time product purchase; null = unknown token. Throws if Google can't be reached. */
+  getProduct?(productId: string, purchaseToken: string): Promise<PlaySubscription | null>;
+  acknowledgeProduct?(productId: string, purchaseToken: string): Promise<void>;
+}
+
+/** purchases.products → the same shape as a subscription (bought = active "for life"; refunded/cancelled = expired). */
+export function parseProduct(productId: string, o: Record<string, unknown>): PlaySubscription {
+  const bought = o.purchaseState === 0;
+  return {
+    state: bought ? "LIFETIME" : o.purchaseState === 2 ? "PENDING" : "REVOKED",
+    productId,
+    expiresAt: bought ? LIFETIME_EXPIRES : 0,
+    autoRenew: false,
+    acknowledged: o.acknowledgementState === 1,
+    obfuscatedAccountId: typeof o.obfuscatedExternalAccountId === "string" ? o.obfuscatedExternalAccountId : null,
+    test: o.purchaseType === 0,
+    linkedPurchaseToken: null,
+  };
 }
 
 /** States in which the buyer still has Pro (CANCELED = won't renew, but paid time remains). */
 const ENTITLED_STATES = new Set(["SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD", "SUBSCRIPTION_STATE_CANCELED"]);
 
 export function isEntitled(s: { state: string; expiresAt: number; productId: string }, now: number): boolean {
+  if (s.productId === LIFETIME_PRODUCT_ID) return s.state === "LIFETIME";
   return s.productId === PRO_PRODUCT_ID && ENTITLED_STATES.has(s.state) && s.expiresAt > now;
 }
 
@@ -109,6 +132,21 @@ export function googlePlay(packageName: string, serviceAccountJson: string | und
       if (res.status === 404 || res.status === 410 || res.status === 400) return null;
       if (!res.ok) throw new Error(`play ${res.status}`);
       return parseSubscription((await res.json()) as Record<string, unknown>);
+    },
+    async getProduct(productId, purchaseToken) {
+      const res = await fetch(`${base}/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(purchaseToken)}`, {
+        headers: { authorization: `Bearer ${await accessToken()}` },
+      });
+      if (res.status === 404 || res.status === 410 || res.status === 400) return null;
+      if (!res.ok) throw new Error(`play ${res.status}`);
+      return parseProduct(productId, (await res.json()) as Record<string, unknown>);
+    },
+    async acknowledgeProduct(productId, purchaseToken) {
+      await fetch(`${base}/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${await accessToken()}`, "content-type": "application/json" },
+        body: "{}",
+      });
     },
     async acknowledge(productId, purchaseToken) {
       await fetch(`${base}/subscriptions/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(purchaseToken)}:acknowledge`, {

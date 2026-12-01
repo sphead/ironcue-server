@@ -1,5 +1,5 @@
 import { sha256Hex } from "./auth.ts";
-import { isEntitled, PRO_PRODUCT_ID, proAccountTag, type PlayApi, type PlaySubscription } from "./play.ts";
+import { isEntitled, LIFETIME_PRODUCT_ID, PRO_PRODUCT_ID, proAccountTag, type PlayApi, type PlaySubscription } from "./play.ts";
 import type { Env } from "./router.ts";
 
 const RECHECK_MS = 12 * 3_600_000;
@@ -29,10 +29,12 @@ async function save(env: Env, userId: string, token: string, s: PlaySubscription
 }
 
 /** Checks a Google Play purchase with Google and links it to this account. */
-export async function linkGooglePurchase(env: Env, play: PlayApi, userId: string, token: string): Promise<LinkResult> {
-  const sub = await play.getSubscription(token);
+export async function linkGooglePurchase(env: Env, play: PlayApi, userId: string, token: string, productId = PRO_PRODUCT_ID): Promise<LinkResult> {
+  const lifetime = productId === LIFETIME_PRODUCT_ID;
+  if (!lifetime && productId !== PRO_PRODUCT_ID) return { ok: false, error: "wrong_product", status: 400 };
+  const sub = lifetime ? (play.getProduct ? await play.getProduct(productId, token) : null) : await play.getSubscription(token);
   if (!sub) return { ok: false, error: "invalid_purchase", status: 400 };
-  if (sub.productId !== PRO_PRODUCT_ID) return { ok: false, error: "wrong_product", status: 400 };
+  if (sub.productId !== productId) return { ok: false, error: "wrong_product", status: 400 };
   // Bought while signed in to another Ironcue account (the app tags each purchase with the account).
   if (sub.obfuscatedAccountId && sub.obfuscatedAccountId !== (await proAccountTag(userId))) {
     return { ok: false, error: "other_account", status: 403 };
@@ -52,7 +54,8 @@ export async function linkGooglePurchase(env: Env, play: PlayApi, userId: string
   }
   if (!sub.acknowledged && isEntitled(sub, Date.now())) {
     try {
-      await play.acknowledge(sub.productId, token);
+      if (lifetime) await play.acknowledgeProduct?.(sub.productId, token);
+      else await play.acknowledge(sub.productId, token);
     } catch {
       /* the app acknowledges too */
     }
@@ -77,7 +80,9 @@ export async function proStatus(env: Env, play: PlayApi | null, userId: string):
     if (play && r.store === "google" && stale && checks < 3) {
       checks++;
       try {
-        const sub = await play.getSubscription(r.token);
+        const sub = r.product_id === LIFETIME_PRODUCT_ID
+          ? (play.getProduct ? await play.getProduct(r.product_id, r.token) : null)
+          : await play.getSubscription(r.token);
         if (sub) {
           await save(env, userId, r.token, sub);
           Object.assign(r, { product_id: sub.productId, state: sub.state, expires_at: sub.expiresAt, auto_renew: sub.autoRenew ? 1 : 0 });

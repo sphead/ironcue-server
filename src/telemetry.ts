@@ -131,7 +131,12 @@ const esc = (s: unknown) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&
 const pct = (a: number | null, n: number) => (a == null ? "–" : n ? `${a} (${Math.round((a / n) * 100)}%)` : "0");
 
 /** A small private dashboard page (opened with the stats key). */
-export function statsPage(s: Stats): string {
+export interface OpenReport { id: number; reason: string; at: number; postId: string | null; username: string | null; caption: string | null; hidden: number | null; banned: number | null; openForUser: number }
+
+export function statsPage(s: Stats, reports: OpenReport[] = [], key = ""): string {
+  const k = encodeURIComponent(key);
+  const btn = (r: OpenReport, action: string, label: string) => `<a class="b" href="/v1/admin/stats?key=${k}&moderate=${action}&report=${r.id}">${label}</a>`;
+  const rep = reports.map((r) => `<tr><td>${new Date(r.at).toISOString().slice(0, 16).replace("T", " ")}</td><td>@${esc(r.username ?? "?")}${r.banned ? " (banned)" : ""}<br><span class="s">${r.openForUser} open</span></td><td>${esc(r.reason)}</td><td class="m">${r.postId ? (r.caption ? esc(r.caption) : "(workout, no caption)") + (r.hidden ? " · hidden" : "") : "(profile)"}</td><td>${btn(r, "dismiss", "OK, keep")} ${r.postId ? btn(r, "delete", "Delete post") : ""} ${btn(r, "ban", "Ban user")}</td></tr>`).join("");
   const card = (label: string, value: unknown, sub = "") =>
     `<div class="c"><div class="l">${esc(label)}</div><div class="v">${esc(value)}</div><div class="s">${esc(sub)}</div></div>`;
   const ret = s.retention.map((r) => `<tr><td>${r.week}</td><td>${r.installs}</td><td>${pct(r.w1, r.installs)}</td><td>${pct(r.w2, r.installs)}</td><td>${pct(r.w4, r.installs)}</td></tr>`).join("");
@@ -139,12 +144,15 @@ export function statsPage(s: Stats): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Ironcue numbers</title>
 <style>body{font:15px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#14161a}main{max-width:860px;margin:auto;padding:20px}h1{font-size:22px}h2{font-size:16px;margin-top:28px}
 .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}.c{background:#fff;border:1px solid #e3e6eb;border-radius:14px;padding:14px}.l{color:#667;font-size:12px;text-transform:uppercase;letter-spacing:.04em}.v{font-size:26px;font-weight:700;margin-top:4px}.s{color:#667;font-size:13px}
-table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e3e6eb;border-radius:14px;overflow:hidden}td,th{padding:8px 10px;border-bottom:1px solid #eef0f3;text-align:left;font-size:14px}th{color:#667;font-weight:600}.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-word}p.n{color:#667;font-size:13px}</style></head><body><main>
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e3e6eb;border-radius:14px;overflow:hidden}td,th{padding:8px 10px;border-bottom:1px solid #eef0f3;text-align:left;font-size:14px}th{color:#667;font-weight:600}.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-word}p.n{color:#667;font-size:13px}a.b{display:inline-block;margin:2px 0;padding:4px 8px;border:1px solid #c9d1dc;border-radius:8px;color:#14161a;text-decoration:none;font-size:13px}</style></head><body><main>
 <h1>Ironcue numbers</h1>
 <div class="g">${card("Installs", s.installs.total, `Android ${s.installs.android} · iPhone ${s.installs.ios} · +${s.installs.last7} this week`)}${card("Accounts", s.accounts.total, `+${s.accounts.last7} this week`)}${card("Active", s.active.last7, `this week · ${s.active.today} today · ${s.active.last30} in 30 days`)}${card("Workouts logged", s.workouts.last7, `this week · ${s.workouts.last30} in 30 days`)}</div>
 <h2>Do people stay? (by the week they installed)</h2>
 <table><tr><th>Week of</th><th>Installs</th><th>Week 1</th><th>Week 2</th><th>Week 4</th></tr>${ret || '<tr><td colspan="5">No installs yet.</td></tr>'}</table>
 <p class="n">"Week 4" = opened the app 28–34 days after installing. "–" = too early to tell. 30% or more at week 4 is a good sign.</p>
+<h2>Reports to review (${reports.length})</h2>
+<table><tr><th>When (UTC)</th><th>User</th><th>Reason</th><th>Post</th><th>Action</th></tr>${rep || '<tr><td colspan="5">Nothing to review.</td></tr>'}</table>
+<p class="n">Apple asks that reports are acted on within 24 hours. A post is hidden automatically after 3 reports until you review it.</p>
 <h2>Crashes (last 14 days)</h2>
 <table><tr><th>Count</th><th>App</th><th>Message</th><th>Last (UTC)</th></tr>${cr || '<tr><td colspan="4">No crashes. 🎉</td></tr>'}</table>
 </main></body></html>`;

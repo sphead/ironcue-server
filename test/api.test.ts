@@ -24,7 +24,15 @@ const fakePlay: PlayApi = {
   async acknowledge(_p, t) {
     acked.push(t);
   },
+  async getProduct(productId, t) {
+    if (playDown) throw new Error("down");
+    return playProducts.get(t) ? { ...playProducts.get(t)!, productId } : null;
+  },
+  async acknowledgeProduct(_p, t) {
+    acked.push(t);
+  },
 };
+const playProducts = new Map<string, PlaySubscription>();
 const enc = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 
 before(async () => {
@@ -585,4 +593,124 @@ test("usage pings, crashes, forget and the private numbers page", async () => {
   assert.equal((await post("/v1/t/forget", { install: id })).status, 200);
   const left = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM installs) + (SELECT COUNT(*) FROM crashes) + (SELECT COUNT(*) FROM install_days) AS n").first<{ n: number }>();
   assert.equal(left?.n, 0);
+});
+
+
+async function signIn(sub: string): Promise<string> {
+  const r = await call("POST", "/v1/auth/google", { body: { idToken: await sign(claims(sub)) } });
+  return ((await r.json()) as { token: string }).token;
+}
+
+test("public profile, posts, follow, like, block, report and moderation", async () => {
+  const a = await signIn("soc-a"), b = await signIn("soc-b"), c = await signIn("soc-c"), d = await signIn("soc-d");
+  const workout = { startedAt: Date.now() - 3_600_000, title: "Push day", minutes: 50, sets: 12, volumeKg: 4000, exercises: [{ name: "Bench", sets: 4, best: "80 kg × 5" }], records: [] };
+
+  // Posting needs a public profile.
+  assert.equal((await call("POST", "/v1/social/posts", { token: a, body: { summary: workout } })).status, 403);
+  assert.equal((await call("PUT", "/v1/social/profile", { token: a, body: { username: "ab", displayName: "A", public: true } })).status, 400);
+  assert.equal((await call("PUT", "/v1/social/profile", { token: a, body: { username: "admin", displayName: "A", public: true } })).status, 400);
+  assert.equal((await call("PUT", "/v1/social/profile", { token: a, body: { username: "lifter_a", displayName: "sh1t head", public: true } })).status, 400);
+  assert.equal((await call("PUT", "/v1/social/profile", { token: a, body: { username: "Lifter_A", displayName: "Alex", public: true } })).status, 200);
+  assert.equal((await call("PUT", "/v1/social/profile", { token: b, body: { username: "lifter_a", displayName: "B", public: true } })).status, 409);
+  for (const [t, u] of [[b, "lifter_b"], [c, "lifter_c"], [d, "lifter_d"]]) {
+    assert.equal((await call("PUT", "/v1/social/profile", { token: t, body: { username: u, displayName: u, public: true } })).status, 200);
+  }
+
+  assert.equal((await call("POST", "/v1/social/posts", { token: a, body: { summary: workout, caption: "visit www.spam.com" } })).status, 400);
+  assert.equal((await call("POST", "/v1/social/posts", { token: a, body: { summary: workout, caption: "fuck yeah" } })).status, 400);
+  const posted = await call("POST", "/v1/social/posts", { token: a, body: { summary: workout, caption: "New bench record!" } });
+  assert.equal(posted.status, 200);
+  const postId = ((await posted.json()) as { id: string }).id;
+
+  // Discover shows it to everyone; Following only after following.
+  type Feed = { posts: { id: string; caption: string; likes: number; liked: boolean; username: string; mine: boolean }[] };
+  const discover = (await (await call("GET", "/v1/social/feed?kind=discover", { token: b })).json()) as Feed;
+  assert.ok(discover.posts.some((p) => p.id === postId && p.username === "lifter_a" && !p.mine));
+  let following = (await (await call("GET", "/v1/social/feed", { token: b })).json()) as Feed;
+  assert.ok(!following.posts.some((p) => p.id === postId));
+  assert.equal((await call("POST", "/v1/social/follow", { token: b, body: { username: "lifter_a" } })).status, 200);
+  following = (await (await call("GET", "/v1/social/feed", { token: b })).json()) as Feed;
+  assert.ok(following.posts.some((p) => p.id === postId));
+
+  assert.equal((await call("PUT", `/v1/social/likes/${postId}`, { token: b })).status, 200);
+  following = (await (await call("GET", "/v1/social/feed", { token: b })).json()) as Feed;
+  const mine = following.posts.find((p) => p.id === postId)!;
+  assert.equal(mine.likes, 1);
+  assert.equal(mine.liked, true);
+
+  const page = (await (await call("GET", "/v1/social/users/lifter_a", { token: b })).json()) as { followers: number; isFollowing: boolean; posts: unknown[] };
+  assert.equal(page.followers, 1);
+  assert.equal(page.isFollowing, true);
+  assert.equal(page.posts.length, 1);
+
+  // Blocking hides both ways and removes the follow.
+  assert.equal((await call("POST", "/v1/social/block", { token: a, body: { username: "lifter_b" } })).status, 200);
+  assert.equal((await call("GET", "/v1/social/users/lifter_a", { token: b })).status, 404);
+  const afterBlock = (await (await call("GET", "/v1/social/feed?kind=discover", { token: b })).json()) as Feed;
+  assert.ok(!afterBlock.posts.some((p) => p.id === postId));
+  const prof = (await (await call("GET", "/v1/social/profile", { token: a })).json()) as { blocked: string[] };
+  assert.deepEqual(prof.blocked, ["lifter_b"]);
+  assert.equal((await call("POST", "/v1/social/unblock", { token: a, body: { username: "lifter_b" } })).status, 200);
+
+  // Three different reports hide the post until it's reviewed.
+  for (const t of [b, c, d]) assert.equal((await call("POST", "/v1/social/report", { token: t, body: { postId, reason: "offensive" } })).status, 200);
+  assert.equal((await call("POST", "/v1/social/report", { token: b, body: { postId, reason: "nonsense" } })).status, 400);
+  const hidden = (await (await call("GET", "/v1/social/feed?kind=discover", { token: c })).json()) as Feed;
+  assert.ok(!hidden.posts.some((p) => p.id === postId));
+
+  const e2 = { ...env, STATS_KEY: "m".repeat(30) };
+  const admin = (q: string) => handle(new Request(`https://api.ironcue.app/v1/admin/stats?key=${"m".repeat(30)}${q}`), e2, { googleKeys: keys, appleKeys: keys, play: null });
+  const html = await (await admin("")).text();
+  assert.ok(html.includes("Reports to review") && html.includes("lifter_a"));
+  const j = (await (await handle(new Request("https://api.ironcue.app/v1/admin/stats", { headers: { authorization: `Bearer ${"m".repeat(30)}` } }), e2, { googleKeys: keys, appleKeys: keys, play: null })).json()) as { reports: { id: number }[] };
+  const back = await admin(`&moderate=dismiss&report=${j.reports[0].id}`);
+  assert.equal(back.status, 303);
+  const shown = (await (await call("GET", "/v1/social/feed?kind=discover", { token: c })).json()) as Feed;
+  assert.ok(shown.posts.some((p) => p.id === postId), "dismissing the report shows the post again");
+
+  // Turning the profile off removes posts; deleting the account removes everything social.
+  assert.equal((await call("DELETE", "/v1/social/profile", { token: a })).status, 200);
+  const gone = (await (await call("GET", "/v1/social/feed?kind=discover", { token: c })).json()) as Feed;
+  assert.ok(!gone.posts.some((p) => p.id === postId));
+  assert.equal((await call("DELETE", "/v1/account", { token: d })).status, 200);
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM profiles WHERE username = 'lifter_d'").first<{ n: number }>();
+  assert.equal(left?.n, 0);
+});
+
+test("share links for routines and programs", async () => {
+  const t = await signIn("share-a");
+  assert.equal((await call("POST", "/v1/share", { token: t, body: { kind: "routine", data: { name: "", items: [] } } })).status, 400);
+  const r = await call("POST", "/v1/share", { token: t, body: { kind: "routine", data: { name: "Push day", items: [{ name: "Barbell Bench Press", sets: 3, reps: 10 }, { name: "Cable Pushdown", sets: 99, reps: 12 }] } } });
+  assert.equal(r.status, 200);
+  const { code, url } = (await r.json()) as { code: string; url: string };
+  assert.match(code, /^[A-Z2-9]{8}$/);
+  assert.equal(url, `https://ironcue.app/r/?c=${code}`);
+  const again = (await (await call("POST", "/v1/share", { token: t, body: { kind: "routine", data: { name: "Push day", items: [{ name: "Barbell Bench Press", sets: 3, reps: 10 }, { name: "Cable Pushdown", sets: 99, reps: 12 }] } } })).json()) as { code: string };
+  assert.equal(again.code, code, "same routine, same link");
+  const got = await call("GET", `/v1/share/${code}`);
+  assert.equal(got.status, 200);
+  assert.equal(got.headers.get("access-control-allow-origin"), "https://ironcue.app");
+  const s = (await got.json()) as { kind: string; data: { name: string; items: { sets: number }[] } };
+  assert.equal(s.kind, "routine");
+  assert.equal(s.data.items[1].sets, 10, "sets are capped");
+  assert.equal((await call("GET", "/v1/share/ZZZZZZZZ")).status, 404);
+  const p = await call("POST", "/v1/share", { token: t, body: { kind: "program", data: { id: "push_pull_legs", daysPerWeek: 3 } } });
+  assert.equal(p.status, 200);
+});
+
+test("lifetime Pro (one-time purchase)", async () => {
+  const t = await signIn("life-a");
+  const me = (await (await call("GET", "/v1/me", { token: t })).json()) as { user: { id: string } };
+  const { proAccountTag } = await import("../src/play.ts");
+  playProducts.set("lifetime-token-123", {
+    state: "LIFETIME", productId: "ironcue_pro_lifetime", expiresAt: 9_000_000_000_000, autoRenew: false, acknowledged: false,
+    obfuscatedAccountId: await proAccountTag(me.user.id), test: true, linkedPurchaseToken: null,
+  });
+  const r = await call("POST", "/v1/pro/google", { token: t, body: { purchaseToken: "lifetime-token-123", productId: "ironcue_pro_lifetime" } });
+  assert.equal(r.status, 200);
+  const st = (await r.json()) as { pro: boolean; autoRenew: boolean };
+  assert.equal(st.pro, true);
+  assert.equal(st.autoRenew, false);
+  assert.ok(acked.includes("lifetime-token-123"));
+  assert.equal((await call("POST", "/v1/pro/google", { token: t, body: { purchaseToken: "lifetime-token-123", productId: "something_else" } })).status, 400);
 });

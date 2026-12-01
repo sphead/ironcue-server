@@ -4,6 +4,7 @@ import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
+import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage } from "./telemetry.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
@@ -32,7 +33,7 @@ export interface Deps {
   play?: PlayApi | null;
 }
 
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 const JOIN_URL = "https://ironcue.app/join/?c=";
 const LIVE_HOURS = 6;
 const MAX_BODY = 16 * 1024;
@@ -98,6 +99,33 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     if (!auth) return err("unauthorized", 401);
     await deleteActivity(env, auth.user.id, activityPath[1]);
     return json({ ok: true });
+  }
+
+  // ---- social and share links (paths with ids)
+  const sharePath = /^\/v1\/share\/([A-Z2-9]{8})$/.exec(url.pathname);
+  if (sharePath && request.method === "GET") {
+    const s = await getShare(env, sharePath[1]);
+    const r = s ? json(s) : err("not_found", 404);
+    // The ironcue.app/r page reads it from the browser.
+    r.headers.set("access-control-allow-origin", "https://ironcue.app");
+    return r;
+  }
+  const socialPath = /^\/v1\/social\/(posts|users|likes)\/([A-Za-z0-9_.-]{3,40})$/.exec(url.pathname);
+  if (socialPath) {
+    const auth = await authenticate(env, request);
+    if (!auth) return err("unauthorized", 401);
+    const [, kind, id] = socialPath;
+    if (kind === "posts" && request.method === "DELETE") {
+      await deletePost(env, auth.user.id, id);
+      return json({ ok: true });
+    }
+    if (kind === "users" && request.method === "GET") {
+      const page = await userPage(env, auth.user.id, id);
+      return page ? json(page) : err("not_found", 404);
+    }
+    if (kind === "likes" && (request.method === "PUT" || request.method === "DELETE")) {
+      return (await like(env, auth.user.id, id, request.method === "PUT")) ? json({ ok: true }) : err("not_found", 404);
+    }
   }
 
   switch (route) {
@@ -368,7 +396,8 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!play) return err("not_configured", 503);
       let r;
       try {
-        r = await linkGooglePurchase(env, play, auth.user.id, token);
+        const product = typeof body?.productId === "string" ? body.productId : undefined;
+        r = await linkGooglePurchase(env, play, auth.user.id, token, product);
       } catch (e) {
         console.error("play check failed", e instanceof Error ? e.message : String(e));
         return err("store_unreachable", 502);
@@ -382,6 +411,74 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!auth) return err("unauthorized", 401);
       await deleteAccount(env, auth.user.id);
       return json({ ok: true, deleted: true });
+    }
+
+    // ---- public profile and feed (opt-in)
+    case "GET /v1/social/profile": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json({ profile: await getProfile(env, auth.user.id), blocked: await blockedList(env, auth.user.id) });
+    }
+    case "PUT /v1/social/profile": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `profile:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      const r = await setProfile(env, auth.user.id, body);
+      return r.ok ? json({ profile: r.profile }) : err(r.error, r.error === "username_taken" ? 409 : 400);
+    }
+    case "DELETE /v1/social/profile": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      await deleteProfile(env, auth.user.id);
+      return json({ ok: true });
+    }
+    case "POST /v1/social/posts": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `post:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      const r = await createPost(env, auth.user.id, body);
+      return r.ok ? json({ id: r.id }) : err(r.error, r.error === "no_profile" ? 403 : 400);
+    }
+    case "GET /v1/social/feed": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const kind = url.searchParams.get("kind") === "discover" ? "discover" : "following";
+      const before = Number(url.searchParams.get("before"));
+      return json({ posts: await feedPosts(env, auth.user.id, kind, Number.isFinite(before) && before > 0 ? before : null) });
+    }
+    case "POST /v1/social/follow":
+    case "POST /v1/social/unfollow":
+    case "POST /v1/social/block":
+    case "POST /v1/social/unblock": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      const on = route.endsWith("/follow") || route.endsWith("/block");
+      const ok = route.includes("block") ? await block(env, auth.user.id, body?.username, on) : await follow(env, auth.user.id, body?.username, on);
+      return ok ? json({ ok: true }) : err("not_found", 404);
+    }
+    case "POST /v1/social/report": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `report:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      return body && (await report(env, auth.user.id, body)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+
+    // ---- share a routine or program: a short link anyone can open
+    case "POST /v1/share": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `share:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const c = body && cleanShare(body.kind, body.data);
+      if (!c) return err("bad_request", 400);
+      const code = await createShare(env, auth.user.id, c.kind, c.data);
+      return json({ code, url: `https://ironcue.app/r/?c=${code}` });
     }
 
     // Anonymous usage: "this install was used today" (+ workouts finished). No account, no IP stored.
@@ -412,10 +509,18 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const given = url.searchParams.get("key") ?? (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
       if (!(await sameSecret(given, key))) return err("not_found", 404);
       const crashMsg = url.searchParams.get("crash");
+      const mod = url.searchParams.get("moderate");
+      const rid = Number(url.searchParams.get("report"));
+      if (mod && Number.isInteger(rid)) {
+        // From the buttons on the numbers page (links carry the key).
+        const ok = await moderate(env, mod, rid);
+        return new Response(null, { status: 303, headers: { location: `/v1/admin/stats?key=${encodeURIComponent(given)}${ok ? "" : "&failed=1"}` } });
+      }
       if (crashMsg) return json({ reports: await crashDetail(env, crashMsg) });
       const s = await stats(env);
-      if (!url.searchParams.has("key")) return json(s);
-      return new Response(statsPage(s), {
+      const reports = await openReports(env);
+      if (!url.searchParams.has("key")) return json({ ...s, reports });
+      return new Response(statsPage(s, reports, given), {
         headers: { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" },
       });
     }

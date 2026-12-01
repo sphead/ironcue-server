@@ -1,3 +1,4 @@
+import { deleteSocialStatements } from "./social.ts";
 import type { Env } from "./router.ts";
 import { leaveCrew } from "./partners.ts";
 
@@ -91,6 +92,7 @@ export async function deleteAccount(env: Env, userId: string): Promise<void> {
   // Leave the crew first, so ownership passes on (or the crew closes) properly.
   await leaveCrew(env, userId);
   await env.DB.batch([
+    ...deleteSocialStatements(env, userId),
     env.DB.prepare("DELETE FROM backups WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM entitlements WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(userId),
