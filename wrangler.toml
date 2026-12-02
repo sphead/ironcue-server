@@ -56,6 +56,13 @@ namespace_id = "1102"
   period = 60
 
 [[ratelimits]]
+name = "RL_SEARCH"
+namespace_id = "1104"
+  [ratelimits.simple]
+  limit = 60
+  period = 60
+
+[[ratelimits]]
 name = "RL_SENSITIVE"
 namespace_id = "1103"
   [ratelimits.simple]

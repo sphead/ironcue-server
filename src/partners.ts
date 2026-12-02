@@ -1,3 +1,4 @@
+import { cleanText } from "./text.ts";
 import type { Env } from "./router.ts";
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
@@ -234,14 +235,17 @@ export function cleanSummary(raw: Record<string, unknown>): Record<string, unkno
   return {
     startedAt,
     finishedAt: num(raw.finishedAt, 0, 9e15) || startedAt,
-    title: str(raw.title, 80),
+    title: cleanText(raw.title, 80),
     minutes: Math.round(num(raw.minutes, 0, 600)),
     sets: Math.round(num(raw.sets, 0, 500)),
     volumeKg: Math.round(num(raw.volumeKg, 0, 1e6)),
     exercises: exercises
       .filter((e): e is Record<string, unknown> => !!e && typeof e === "object")
-      .map((e) => ({ name: str(e.name, 60), sets: Math.round(num(e.sets, 0, 50)), best: str(e.best, 24) })),
-    records: records.filter((r): r is string => typeof r === "string").map((r) => r.slice(0, 100)),
+      .map((e) => {
+        const reps = Math.round(num(e.reps, 0, 100));
+        return { name: cleanText(e.name, 60), sets: Math.round(num(e.sets, 0, 50)), ...(reps > 0 ? { reps } : {}), best: cleanText(e.best, 24) };
+      }),
+    records: records.filter((r): r is string => typeof r === "string").map((r) => cleanText(r, 100)),
   };
 }
 

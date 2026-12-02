@@ -86,6 +86,17 @@ jobs:
             echo "::notice::STATS_KEY not set (24+ characters): the numbers page stays off."
           fi
 
+      - name: Key that encrypts gym names at rest
+        if: github.event_name != 'pull_request'
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          if [ ${#DATA_KEY} -ge 32 ]; then
+            printf '%s' "$DATA_KEY" | npx wrangler secret put DATA_KEY
+          else
+            echo "::notice::DATA_KEY not set (32+ random characters): gym names stay off."
+          fi
+
       - name: Smoke test
         if: github.event_name != 'pull_request'
         run: |

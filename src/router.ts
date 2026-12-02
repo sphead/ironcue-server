@@ -4,6 +4,7 @@ import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
+import { board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage } from "./telemetry.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
@@ -22,6 +23,10 @@ export interface Env {
   RL_AUTH?: Limiter;
   /** Per account: invite codes, purchases and uploads. */
   RL_SENSITIVE?: Limiter;
+  /** Per account: search, suggestions, boards (typing searches, so a higher limit). */
+  RL_SEARCH?: Limiter;
+  /** 32+ random characters (Worker secret): encrypts gym names at rest. Gym features are off until it's set. */
+  DATA_KEY?: string;
   /** Key for the private numbers page (Worker secret). The page is off until it's set. */
   STATS_KEY?: string;
 }
@@ -120,6 +125,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       return json({ ok: true });
     }
     if (kind === "users" && request.method === "GET") {
+      if (!(await within(env.RL_SEARCH, `user:${auth.user.id}`))) return tooMany();
       const page = await userPage(env, auth.user.id, id);
       return page ? json(page) : err("not_found", 404);
     }
@@ -426,7 +432,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const body = await readJson(request);
       if (!body) return err("bad_request", 400);
       const r = await setProfile(env, auth.user.id, body);
-      return r.ok ? json({ profile: r.profile }) : err(r.error, r.error === "username_taken" ? 409 : 400);
+      return r.ok ? json({ profile: r.profile }) : err(r.error, r.error === "username_taken" ? 409 : r.error === "gym_unavailable" ? 503 : 400);
     }
     case "DELETE /v1/social/profile": {
       const auth = await authenticate(env, request);
@@ -456,11 +462,67 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     case "POST /v1/social/unblock": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SEARCH, `follow:${auth.user.id}`))) return tooMany();
       const body = await readJson(request);
       const on = route.endsWith("/follow") || route.endsWith("/block");
       const ok = route.includes("block") ? await block(env, auth.user.id, body?.username, on) : await follow(env, auth.user.id, body?.username, on);
       return ok ? json({ ok: true }) : err("not_found", 404);
     }
+    // ---- community: search, suggestions, boards, challenges
+    case "GET /v1/social/search": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SEARCH, `search:${auth.user.id}`))) return tooMany();
+      const q = cleanQuery(url.searchParams.get("q"));
+      if (!q) return json({ people: [], routines: [] });
+      const kind = url.searchParams.get("kind");
+      if (kind === "routines") return json({ people: [], routines: await searchRoutines(env, auth.user.id, q) });
+      return json({ people: await searchPeople(env, auth.user.id, q), routines: [] });
+    }
+    case "GET /v1/social/suggestions": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SEARCH, `suggest:${auth.user.id}`))) return tooMany();
+      return json({ people: await suggestions(env, auth.user.id) });
+    }
+    case "GET /v1/social/boards": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SEARCH, `boards:${auth.user.id}`))) return tooMany();
+      const kind: BoardKind = url.searchParams.get("kind") === "improvers" ? "improvers" : "consistent";
+      const sc = url.searchParams.get("scope");
+      const scope: Scope = sc === "following" || sc === "gym" || sc === "level" ? sc : "everyone";
+      return json(await board(env, auth.user.id, kind, scope));
+    }
+    case "PUT /v1/social/stats": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `stats:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      await putProgress(env, auth.user.id, body.challenges);
+      if (body.stats === undefined) return json({ ok: true, stats: false });
+      const st = body.stats && typeof body.stats === "object" && !Array.isArray(body.stats) ? (body.stats as Record<string, unknown>) : null;
+      if (!st) return err("bad_request", 400);
+      const r = await putStats(env, auth.user.id, auth.user.created_at, st);
+      if (!r.ok && r.error === "bad_request") return err("bad_request", 400);
+      return json({ ok: true, stats: r.ok });
+    }
+    case "GET /v1/social/challenges": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json(await challenges(env, auth.user.id));
+    }
+    case "POST /v1/social/challenges/join":
+    case "POST /v1/social/challenges/leave": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `challenge:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body || !(await joinChallenge(env, auth.user.id, body.id, route.endsWith("/join")))) return err("bad_request", 400);
+      return json(await challenges(env, auth.user.id));
+    }
+
     case "POST /v1/social/report": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);

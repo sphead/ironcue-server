@@ -714,3 +714,127 @@ test("lifetime Pro (one-time purchase)", async () => {
   assert.ok(acked.includes("lifetime-token-123"));
   assert.equal((await call("POST", "/v1/pro/google", { token: t, body: { purchaseToken: "lifetime-token-123", productId: "something_else" } })).status, 400);
 });
+
+test("community: search, suggestions, boards, challenges, privacy and validation", async () => {
+  env.DATA_KEY = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
+  const a = await signIn("com-a"), b = await signIn("com-b"), c = await signIn("com-c"), hidden = await signIn("com-h");
+  const prof = (t: string, body: Record<string, unknown>) => call("PUT", "/v1/social/profile", { token: t, body: { public: true, ...body } });
+  assert.equal((await prof(a, { username: "maya_r", displayName: "Maya", gym: "Downtown Fitness", onBoards: true })).status, 200);
+  assert.equal((await prof(b, { username: "dev_k", displayName: "Dev", gym: "downtown  FITNESS!", onBoards: true })).status, 200);
+  assert.equal((await prof(c, { username: "lea_p", displayName: "Léa‮evil", onBoards: false })).status, 200);
+  assert.equal((await prof(hidden, { username: "secret_sam", displayName: "Sam", discoverable: false })).status, 200);
+  // Gym names: no links, not empty after cleaning.
+  assert.equal((await prof(c, { username: "lea_p", displayName: "Léa", gym: "www.gym.com" })).status, 400);
+  assert.equal((await prof(c, { username: "lea_p", displayName: "Léa", gym: "!!" })).status, 400);
+
+  // The gym is encrypted at rest, and the plain name is nowhere in the row.
+  const row = await env.DB.prepare("SELECT gym_enc, gym_tag, display_name FROM profiles WHERE username = 'maya_r'").first<{ gym_enc: string; gym_tag: string }>();
+  assert.ok(row!.gym_enc.startsWith("v1.") && !row!.gym_enc.toLowerCase().includes("downtown"));
+  const rowB = await env.DB.prepare("SELECT gym_tag FROM profiles WHERE username = 'dev_k'").first<{ gym_tag: string }>();
+  assert.equal(rowB!.gym_tag, row!.gym_tag, "same gym, written differently, matches");
+  // Moving the sealed value to another account doesn't decrypt (bound to its owner).
+  await env.DB.prepare("UPDATE profiles SET gym_enc = ? WHERE username = 'lea_p'").bind(row!.gym_enc).run();
+  type Me = { profile: { gym: string | null; onBoards: boolean; discoverable: boolean } };
+  assert.equal(((await (await call("GET", "/v1/social/profile", { token: c })).json()) as Me).profile.gym, null);
+  assert.equal(((await (await call("GET", "/v1/social/profile", { token: a })).json()) as Me).profile.gym, "Downtown Fitness");
+  // Display names lose direction-override characters.
+  const lea = await env.DB.prepare("SELECT display_name FROM profiles WHERE username = 'lea_p'").first<{ display_name: string }>();
+  assert.ok(!lea!.display_name.includes("‮"));
+
+  // Search: people who chose to be findable only; never ids or emails; query is sanitized.
+  type People = { people: Array<Record<string, unknown>> };
+  const s1 = (await (await call("GET", "/v1/social/search?q=%40Maya", { token: b })).json()) as People;
+  assert.deepEqual(s1.people.map((p) => p.username), ["maya_r"]);
+  assert.deepEqual(Object.keys(s1.people[0]).sort(), ["displayName", "isFollowing", "level", "username"]);
+  const s2 = (await (await call("GET", "/v1/social/search?q=sam", { token: b })).json()) as People;
+  assert.equal(s2.people.length, 0, "not findable = not in search");
+  const s3 = (await (await call("GET", "/v1/social/search?q=%25", { token: b })).json()) as People;
+  assert.equal(s3.people.length, 0, "wildcards are not a query");
+  const s4 = (await (await call("GET", "/v1/social/search?q=downtown%20fitness", { token: c })).json()) as People;
+  assert.deepEqual(s4.people.map((p) => p.username).sort(), ["dev_k", "maya_r"], "exact gym name finds people there");
+  assert.equal((await call("GET", "/v1/social/search?q=maya")).status, 401);
+
+  // No username probing: blocking or reporting a private or missing account answers the same.
+  for (const u of ["secret_sam", "nobody_here"]) {
+    assert.equal((await call("POST", "/v1/social/block", { token: a, body: { username: u } })).status, 200);
+    assert.equal((await call("POST", "/v1/social/report", { token: a, body: { username: u, reason: "spam" } })).status, 200);
+  }
+  assert.equal((await call("GET", "/v1/social/users/secret_sam", { token: b })).status, 200, "not findable is still a public page");
+  await call("POST", "/v1/social/unblock", { token: a, body: { username: "secret_sam" } });
+
+  // Stats: validated, clamped, and stored only as far as allowed.
+  const stats = (t: string, st: Record<string, unknown>, challenges?: Record<string, unknown>) =>
+    call("PUT", "/v1/social/stats", { token: t, body: { stats: st, ...(challenges ? { challenges } : {}) } });
+  const good = { level: 9, goal: 4, days: 0b0010101, streak: 30, improvePct: 12.5, workouts30: 14, experience: "intermediate", programId: "ppl" };
+  assert.equal((await stats(a, { ...good, level: "9" })).status, 400, "strings are not numbers");
+  assert.equal((await stats(a, { ...good, programId: "<script>" })).status, 400);
+  assert.equal((await stats(a, { ...good, experience: "god" })).status, 200);
+  assert.equal((await stats(a, good)).status, 200);
+  assert.equal((await stats(b, { ...good, improvePct: 95, streak: 2, programId: "ppl", days: 0b0010110 })).status, 200);
+  assert.equal((await stats(c, { ...good, programId: "ppl" })).status, 200);
+  const sa = await env.DB.prepare("SELECT streak FROM social_stats s JOIN profiles p ON p.user_id = s.user_id WHERE p.username = 'maya_r'").first<{ streak: number }>();
+  assert.equal(sa!.streak, 1, "a brand-new account can't claim a 30-week streak");
+  const sc = await env.DB.prepare("SELECT streak, improve_pct FROM social_stats s JOIN profiles p ON p.user_id = s.user_id WHERE p.username = 'lea_p'").first<{ streak: number; improve_pct: number | null }>();
+  assert.equal(sc!.streak, 0);
+  assert.equal(sc!.improve_pct, null, "boards off = board numbers not kept");
+
+  // Boards: only people who opted in; impossible improvements left out.
+  type Board = { entries: Array<{ username: string; value: number }>; you: { rank: number } | null; onBoards: boolean };
+  const bc = (await (await call("GET", "/v1/social/boards?kind=consistent", { token: c })).json()) as Board;
+  assert.deepEqual(bc.entries.map((e) => e.username).sort(), ["dev_k", "maya_r"]);
+  assert.equal(bc.you, null);
+  const bi = (await (await call("GET", "/v1/social/boards?kind=improvers&scope=gym", { token: a })).json()) as Board;
+  assert.deepEqual(bi.entries.map((e) => e.username), ["maya_r"], "95% in a month is not believable");
+  assert.equal(bi.you?.rank, 1);
+
+  // Suggestions come with a reason and never repeat people you follow.
+  type Sug = { people: Array<{ username: string; reason: string }> };
+  const sug = (await (await call("GET", "/v1/social/suggestions", { token: b })).json()) as Sug;
+  assert.ok(sug.people.some((p) => p.username === "maya_r" && p.reason === "program"));
+  assert.ok(!sug.people.some((p) => p.username === "secret_sam"));
+  await call("POST", "/v1/social/follow", { token: b, body: { username: "maya_r" } });
+  const sug2 = (await (await call("GET", "/v1/social/suggestions", { token: b })).json()) as Sug;
+  assert.ok(!sug2.people.some((p) => p.username === "maya_r"));
+
+  // Turning boards off removes board numbers at once.
+  assert.equal((await prof(b, { username: "dev_k", displayName: "Dev", onBoards: false })).status, 200);
+  const sb = await env.DB.prepare("SELECT streak, improve_pct FROM social_stats s JOIN profiles p ON p.user_id = s.user_id WHERE p.username = 'dev_k'").first<{ streak: number; improve_pct: number | null }>();
+  assert.equal(sb!.streak, 0);
+  assert.equal(sb!.improve_pct, null);
+
+  // Challenges: this month only, progress capped by the calendar, badge when done.
+  type Ch = { month: string; challenges: Array<{ id: string; kind: string; joined: boolean; progress: number; members: number }>; badges: string[] };
+  const ch = (await (await call("GET", "/v1/social/challenges", { token: a })).json()) as Ch;
+  const w = ch.challenges.find((x) => x.kind === "workouts")!;
+  assert.equal((await call("POST", "/v1/social/challenges/join", { token: a, body: { id: "1999-01-workouts" } })).status, 400);
+  assert.equal((await call("POST", "/v1/social/challenges/join", { token: a, body: { id: w.id } })).status, 200);
+  await call("PUT", "/v1/social/stats", { token: a, body: { challenges: { [w.id]: 9999, "1999-01-sets": 5 } } });
+  const ch2 = (await (await call("GET", "/v1/social/challenges", { token: a })).json()) as Ch;
+  const w2 = ch2.challenges.find((x) => x.kind === "workouts")!;
+  const day = new Date().getUTCDate();
+  assert.equal(w2.progress, Math.min(9999, 3 * day));
+  assert.equal(w2.members, 1);
+  assert.equal(ch2.badges.length, w2.progress >= 12 ? 1 : 0);
+
+  // Copy workout needs reps: posts keep sets and reps per exercise.
+  const workout = { startedAt: Date.now() - 3_600_000, title: "Push day", minutes: 50, sets: 12, volumeKg: 4000, exercises: [{ name: "Bench​ press", sets: 4, reps: 6, best: "80 kg × 5" }], records: [] };
+  const posted = (await (await call("POST", "/v1/social/posts", { token: a, body: { summary: workout } })).json()) as { id: string };
+  const page = (await (await call("GET", "/v1/social/users/maya_r", { token: b })).json()) as { gym: string; programId: string; streak: number; posts: Array<{ id: string; workout: { exercises: Array<{ name: string; reps: number }> } }> };
+  const p = page.posts.find((x) => x.id === posted.id)!;
+  assert.equal(p.workout.exercises[0].reps, 6);
+  assert.equal(p.workout.exercises[0].name, "Bench press", "zero-width characters removed");
+  assert.equal(page.gym, "Downtown Fitness");
+  assert.equal(page.programId, "ppl");
+
+  // Routine search finds shared routines of findable people only.
+  await call("POST", "/v1/share", { token: a, body: { kind: "routine", data: { name: "Maya's Push", items: [{ name: "Bench", sets: 4, reps: 6 }] } } });
+  await call("POST", "/v1/share", { token: hidden, body: { kind: "routine", data: { name: "Secret Push", items: [{ name: "Bench", sets: 4, reps: 6 }] } } });
+  const rs = (await (await call("GET", "/v1/social/search?q=push&kind=routines", { token: c })).json()) as { routines: Array<{ name: string; by: string }> };
+  assert.deepEqual(rs.routines.map((r) => r.by), ["maya_r"]);
+
+  // Deleting the profile removes stats and challenge entries too.
+  await call("DELETE", "/v1/social/profile", { token: a });
+  const gone = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM social_stats WHERE user_id = u.id) + (SELECT COUNT(*) FROM challenge_members WHERE user_id = u.id) AS n FROM users u JOIN identities i ON i.user_id = u.id WHERE i.subject = 'com-a'").first<{ n: number }>();
+  assert.equal(gone!.n, 0);
+  env.DATA_KEY = undefined;
+});

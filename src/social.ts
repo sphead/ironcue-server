@@ -2,6 +2,9 @@
 // Posts are workout summaries plus an optional short caption: no photos, no comments, no links.
 import { cleanSummary, newCode } from "./partners.ts";
 import type { Env } from "./router.ts";
+import { gymTag, normalizeGym, openGym } from "./community.ts";
+import { seal } from "./seal.ts";
+import { cleanText, searchKey } from "./text.ts";
 
 export const USERNAME = /^[a-z0-9_.]{3,20}$/;
 const RESERVED = new Set(["admin", "ironcue", "support", "help", "moderator", "official", "staff", "root", "system", "null", "undefined"]);
@@ -30,31 +33,69 @@ export function isClean(text: string): boolean {
 }
 const LINK = /(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|app|co|me|ly|gg|tv|ca|fr|es|xyz)\b|@[a-z0-9_]{3,})/i;
 
-export interface Profile { username: string; displayName: string; public: boolean }
-
-export async function getProfile(env: Env, userId: string): Promise<Profile | null> {
-  const r = await env.DB.prepare("SELECT username, display_name, public FROM profiles WHERE user_id = ?").bind(userId)
-    .first<{ username: string; display_name: string; public: number }>();
-  return r ? { username: r.username, displayName: r.display_name, public: r.public === 1 } : null;
+export interface Profile {
+  username: string; displayName: string; public: boolean;
+  discoverable: boolean; onBoards: boolean; showProgram: boolean; gym: string | null;
 }
 
-export type ProfileResult = { ok: true; profile: Profile } | { ok: false; error: "bad_username" | "username_taken" | "not_allowed" | "bad_name" };
+export async function getProfile(env: Env, userId: string): Promise<Profile | null> {
+  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, gym_enc FROM profiles WHERE user_id = ?").bind(userId)
+    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; gym_enc: string | null }>();
+  if (!r) return null;
+  return {
+    username: r.username, displayName: r.display_name, public: r.public === 1,
+    discoverable: r.discoverable === 1, onBoards: r.on_boards === 1, showProgram: r.show_program === 1,
+    gym: await openGym(env, userId, r.gym_enc),
+  };
+}
+
+export type ProfileResult =
+  | { ok: true; profile: Profile }
+  | { ok: false; error: "bad_username" | "username_taken" | "not_allowed" | "bad_name" | "bad_gym" | "gym_unavailable" };
+
+const bool = (v: unknown, fallback: boolean) => (typeof v === "boolean" ? v : fallback);
 
 export async function setProfile(env: Env, userId: string, body: Record<string, unknown>): Promise<ProfileResult> {
   const username = typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
-  const displayName = typeof body.displayName === "string" ? body.displayName.trim().replace(/\s+/g, " ").slice(0, 40) : "";
+  const displayName = cleanText(body.displayName, 40);
   const pub = body.public === true;
   if (!USERNAME.test(username) || RESERVED.has(username)) return { ok: false, error: "bad_username" };
   if (!isClean(username) || !isClean(displayName)) return { ok: false, error: "not_allowed" };
   if (displayName.length < 1 || LINK.test(displayName)) return { ok: false, error: "bad_name" };
-  const banned = await env.DB.prepare("SELECT banned FROM profiles WHERE user_id = ?").bind(userId).first<{ banned: number }>();
+  // Gym: optional free text, sealed at rest; only a keyed hash is kept for matching.
+  let gymEnc: string | null = null;
+  let gymHash: string | null = null;
+  const gym = cleanText(body.gym, 40);
+  if (gym) {
+    if (gym.length < 2 || normalizeGym(gym).length < 2) return { ok: false, error: "bad_gym" };
+    if (!isClean(gym)) return { ok: false, error: "not_allowed" };
+    if (LINK.test(gym)) return { ok: false, error: "bad_gym" };
+    gymEnc = await seal(env.DATA_KEY, gym, `gym:${userId}`);
+    gymHash = await gymTag(env, gym);
+    if (!gymEnc || !gymHash) return { ok: false, error: "gym_unavailable" };
+  }
+  const prev = await env.DB.prepare("SELECT banned, discoverable, on_boards, show_program FROM profiles WHERE user_id = ?").bind(userId)
+    .first<{ banned: number; discoverable: number; on_boards: number; show_program: number }>();
+  const discoverable = bool(body.discoverable, prev ? prev.discoverable === 1 : true);
+  const onBoards = bool(body.onBoards, prev ? prev.on_boards === 1 : false);
+  const showProgram = bool(body.showProgram, prev ? prev.show_program === 1 : true);
   const taken = await env.DB.prepare("SELECT user_id FROM profiles WHERE username = ?").bind(username).first<{ user_id: string }>();
   if (taken && taken.user_id !== userId) return { ok: false, error: "username_taken" };
-  await env.DB.prepare(
-    "INSERT INTO profiles (user_id, username, display_name, public, created_at) VALUES (?1, ?2, ?3, ?4, ?5) " +
-      "ON CONFLICT(user_id) DO UPDATE SET username = ?2, display_name = ?3, public = ?4",
-  ).bind(userId, username, displayName, pub && !banned?.banned ? 1 : 0, Date.now()).run();
-  return { ok: true, profile: { username, displayName, public: pub && !banned?.banned } };
+  const isPublic = pub && !prev?.banned;
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO profiles (user_id, username, display_name, public, created_at, discoverable, on_boards, show_program, gym_enc, gym_tag) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(user_id) DO UPDATE SET username = ?2, display_name = ?3, public = ?4, " +
+        "discoverable = ?6, on_boards = ?7, show_program = ?8, gym_enc = ?9, gym_tag = ?10",
+    ).bind(userId, username, displayName, isPublic ? 1 : 0, Date.now(), discoverable ? 1 : 0, onBoards ? 1 : 0, showProgram ? 1 : 0, gymEnc, gymHash),
+    // Turning a choice off removes what it allowed, right away.
+    env.DB.prepare(
+      "UPDATE social_stats SET streak = CASE WHEN ?2 THEN streak ELSE 0 END, improve_pct = CASE WHEN ?2 THEN improve_pct ELSE NULL END, " +
+        "program_id = CASE WHEN ?3 THEN program_id ELSE NULL END, experience = CASE WHEN ?3 THEN experience ELSE NULL END, days = CASE WHEN ?3 THEN days ELSE 0 END " +
+        "WHERE user_id = ?1",
+    ).bind(userId, onBoards ? 1 : 0, discoverable ? 1 : 0),
+  ]);
+  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, gym: gym || null } };
 }
 
 /** Turning the public profile off removes it, your posts, likes and follows. */
@@ -63,6 +104,8 @@ export async function deleteProfile(env: Env, userId: string): Promise<void> {
     env.DB.prepare("DELETE FROM likes WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
     env.DB.prepare("DELETE FROM posts WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM follows WHERE follower_id = ? OR followee_id = ?").bind(userId, userId),
+    env.DB.prepare("DELETE FROM social_stats WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM challenge_members WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM profiles WHERE user_id = ? AND banned = 0").bind(userId),
   ]);
 }
@@ -74,7 +117,7 @@ export async function createPost(env: Env, userId: string, body: Record<string, 
   if (!p || p.public !== 1 || p.banned === 1) return { ok: false, error: "no_profile" };
   const summary = body.summary && typeof body.summary === "object" ? cleanSummary(body.summary as Record<string, unknown>) : null;
   if (!summary) return { ok: false, error: "bad_request" };
-  const caption = typeof body.caption === "string" ? body.caption.trim().replace(/\s+/g, " ").slice(0, 140) : "";
+  const caption = cleanText(body.caption, 140);
   const title = String(summary.title ?? "");
   if (!isClean(caption) || !isClean(title)) return { ok: false, error: "not_allowed" };
   if (LINK.test(caption) || LINK.test(title)) return { ok: false, error: "no_links" };
@@ -130,6 +173,9 @@ export async function userPage(env: Env, me: string, username: string) {
   const blocked = await env.DB.prepare("SELECT 1 AS x FROM blocks WHERE (blocker_id = ?1 AND blocked_id = ?2) OR (blocker_id = ?2 AND blocked_id = ?1)")
     .bind(me, u.user_id).first();
   if (blocked) return null;
+  const extra = await env.DB.prepare(
+    "SELECT pr.show_program, pr.on_boards, pr.gym_enc, s.program_id, s.level, s.streak FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE pr.user_id = ?",
+  ).bind(u.user_id).first<{ show_program: number; on_boards: number; gym_enc: string | null; program_id: string | null; level: number | null; streak: number | null }>();
   const counts = await env.DB.prepare(
     "SELECT (SELECT COUNT(*) FROM follows WHERE followee_id = ?1) AS followers, (SELECT COUNT(*) FROM follows WHERE follower_id = ?1) AS following, " +
       "EXISTS(SELECT 1 FROM follows WHERE follower_id = ?2 AND followee_id = ?1) AS isFollowing",
@@ -139,6 +185,10 @@ export async function userPage(env: Env, me: string, username: string) {
   return {
     username: u.username, displayName: u.display_name, mine: u.user_id === me,
     followers: counts?.followers ?? 0, following: counts?.following ?? 0, isFollowing: counts?.isFollowing === 1, posts,
+    level: extra?.level ?? null,
+    programId: extra?.show_program === 1 ? extra.program_id : null,
+    streak: extra?.on_boards === 1 ? extra.streak : null,
+    gym: await openGym(env, u.user_id, extra?.gym_enc ?? null),
   };
 }
 
@@ -171,9 +221,11 @@ export async function like(env: Env, me: string, postId: string, on: boolean): P
   return true;
 }
 
+/** Always "true" for a well-formed username: the answer must not reveal whether a private account exists. */
 export async function block(env: Env, me: string, username: unknown, on: boolean): Promise<boolean> {
+  if (typeof username !== "string" || !USERNAME.test(username.toLowerCase())) return false;
   const them = await userIdOf(env, username);
-  if (!them || them === me) return false;
+  if (!them || them === me) return true;
   if (on) {
     await env.DB.batch([
       env.DB.prepare("INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)").bind(me, them, Date.now()),
@@ -198,12 +250,16 @@ export async function report(env: Env, me: string, body: Record<string, unknown>
   let target: string | null = null;
   let postId: string | null = null;
   if (typeof body.postId === "string") {
+    if (!/^[0-9a-f-]{36}$/.test(body.postId)) return false;
     const p = await env.DB.prepare("SELECT user_id FROM posts WHERE id = ?").bind(body.postId).first<{ user_id: string }>();
-    if (!p) return false;
+    if (!p) return true;
     target = p.user_id;
     postId = body.postId;
   } else {
+    if (typeof body.username !== "string" || !USERNAME.test(body.username.toLowerCase())) return false;
     target = await userIdOf(env, body.username);
+    // Same answer whether or not the account exists (no username probing through reports).
+    if (!target || target === me) return true;
   }
   if (!target || target === me) return false;
   await env.DB.prepare("INSERT OR IGNORE INTO reports (reporter_id, target_user_id, post_id, reason, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -261,14 +317,14 @@ export function cleanShare(kind: unknown, raw: unknown): { kind: "routine" | "pr
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
   if (kind === "routine") {
-    const name = typeof o.name === "string" ? o.name.trim().slice(0, 60) : "";
+    const name = cleanText(o.name, 60);
     const items = Array.isArray(o.items) ? o.items.slice(0, 30) : [];
     const clean = items.filter((i): i is Record<string, unknown> => !!i && typeof i === "object").map((i) => ({
-      name: typeof i.name === "string" ? i.name.slice(0, 60) : "",
+      name: cleanText(i.name, 60),
       sets: Number.isInteger(i.sets) ? Math.min(10, Math.max(1, i.sets as number)) : 3,
       reps: Number.isInteger(i.reps) ? Math.min(50, Math.max(1, i.reps as number)) : 10,
     })).filter((i) => i.name);
-    if (!name || !clean.length || !isClean(name) || clean.some((i) => !isClean(i.name))) return null;
+    if (!name || !clean.length || !isClean(name) || LINK.test(name) || clean.some((i) => !isClean(i.name) || LINK.test(i.name))) return null;
     return { kind, data: { name, items: clean } };
   }
   if (kind === "program") {
@@ -287,7 +343,8 @@ export async function createShare(env: Env, userId: string, kind: "routine" | "p
   const same = await env.DB.prepare("SELECT code FROM shares WHERE user_id = ? AND kind = ? AND data = ?").bind(userId, kind, text).first<{ code: string }>();
   if (same) return same.code;
   const code = newCode();
-  await env.DB.prepare("INSERT INTO shares (code, user_id, kind, data, created_at) VALUES (?, ?, ?, ?, ?)").bind(code, userId, kind, text, Date.now()).run();
+  const nameKey = kind === "routine" ? searchKey(String(data.name ?? "")) || null : null;
+  await env.DB.prepare("INSERT INTO shares (code, user_id, kind, data, created_at, name_key) VALUES (?, ?, ?, ?, ?, ?)").bind(code, userId, kind, text, Date.now(), nameKey).run();
   return code;
 }
 
@@ -307,6 +364,8 @@ export function deleteSocialStatements(env: Env, userId: string): D1PreparedStat
     env.DB.prepare("DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM reports WHERE reporter_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM shares WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM social_stats WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM challenge_members WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM profiles WHERE user_id = ?").bind(userId),
   ];
 }
