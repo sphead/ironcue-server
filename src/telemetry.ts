@@ -133,9 +133,10 @@ const pct = (a: number | null, n: number) => (a == null ? "–" : n ? `${a} (${M
 /** A small private dashboard page (opened with the stats key). */
 export interface OpenReport { id: number; reason: string; at: number; postId: string | null; username: string | null; caption: string | null; hidden: number | null; banned: number | null; openForUser: number }
 
-export function statsPage(s: Stats, reports: OpenReport[] = [], key = ""): string {
-  const k = encodeURIComponent(key);
-  const btn = (r: OpenReport, action: string, label: string) => `<a class="b" href="/v1/admin/stats?key=${k}&moderate=${action}&report=${r.id}">${label}</a>`;
+export function statsPage(s: Stats, reports: OpenReport[] = [], base = ""): string {
+  const btn = (r: OpenReport, action: string, label: string) =>
+    `<form method="post" action="${esc(base)}/moderate" style="display:inline"><input type="hidden" name="action" value="${action}">` +
+    `<input type="hidden" name="report" value="${r.id}"><button class="b" type="submit">${label}</button></form>`;
   const rep = reports.map((r) => `<tr><td>${new Date(r.at).toISOString().slice(0, 16).replace("T", " ")}</td><td>@${esc(r.username ?? "?")}${r.banned ? " (banned)" : ""}<br><span class="s">${r.openForUser} open</span></td><td>${esc(r.reason)}</td><td class="m">${r.postId ? (r.caption ? esc(r.caption) : "(workout, no caption)") + (r.hidden ? " · hidden" : "") : "(profile)"}</td><td>${btn(r, "dismiss", "OK, keep")} ${r.postId ? btn(r, "delete", "Delete post") : ""} ${btn(r, "ban", "Ban user")}</td></tr>`).join("");
   const card = (label: string, value: unknown, sub = "") =>
     `<div class="c"><div class="l">${esc(label)}</div><div class="v">${esc(value)}</div><div class="s">${esc(sub)}</div></div>`;

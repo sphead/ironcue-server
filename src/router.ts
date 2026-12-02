@@ -106,6 +106,17 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     return json({ ok: true });
   }
 
+  // ---- private numbers and moderation page, at a secret address: /a/<token>[/json|/crash|/moderate]
+  // token = base64url(HMAC-SHA-256(STATS_KEY, "ironcue-admin-v1")): 256 bits, can't be guessed or listed, and the key
+  // itself never appears in a URL. Any wrong address gets the same 404 as every unknown path.
+  const adminPath = /^\/a\/([A-Za-z0-9_-]{43})(\/json|\/crash|\/moderate)?$/.exec(url.pathname);
+  if (url.pathname.startsWith("/a/")) {
+    if (!(await within(env.RL_AUTH, `admin:${ip}`))) return tooMany();
+    const expected = await adminToken(env.STATS_KEY);
+    if (!adminPath || !expected || !(await sameSecret(adminPath[1], expected))) return err("not_found", 404);
+    return adminRoute(request, env, url, `/a/${expected}`, adminPath[2] ?? "");
+  }
+
   // ---- social and share links (paths with ids)
   const sharePath = /^\/v1\/share\/([A-Z2-9]{8})$/.exec(url.pathname);
   if (sharePath && request.method === "GET") {
@@ -563,31 +574,51 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       return json({ ok: true });
     }
 
-    // Private numbers page: /v1/admin/stats?key=… (HTML) or with "authorization: Bearer …" (JSON).
-    case "GET /v1/admin/stats": {
-      const key = env.STATS_KEY;
-      if (!key || key.length < 24) return err("not_found", 404);
-      if (!(await within(env.RL_AUTH, `stats:${ip}`))) return tooMany();
-      const given = url.searchParams.get("key") ?? (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
-      if (!(await sameSecret(given, key))) return err("not_found", 404);
-      const crashMsg = url.searchParams.get("crash");
-      const mod = url.searchParams.get("moderate");
-      const rid = Number(url.searchParams.get("report"));
-      if (mod && Number.isInteger(rid)) {
-        // From the buttons on the numbers page (links carry the key).
-        const ok = await moderate(env, mod, rid);
-        return new Response(null, { status: 303, headers: { location: `/v1/admin/stats?key=${encodeURIComponent(given)}${ok ? "" : "&failed=1"}` } });
-      }
-      if (crashMsg) return json({ reports: await crashDetail(env, crashMsg) });
-      const s = await stats(env);
-      const reports = await openReports(env);
-      if (!url.searchParams.has("key")) return json({ ...s, reports });
-      return new Response(statsPage(s, reports, given), {
-        headers: { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" },
-      });
-    }
   }
   return err("not_found", 404);
+}
+
+/** The secret page address for this key, or null when no key (24+ characters) is set. */
+export async function adminToken(key: string | undefined): Promise<string | null> {
+  if (!key || key.length < 24) return null;
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode("ironcue-admin-v1")));
+  let b = "";
+  for (const x of sig) b += String.fromCharCode(x);
+  return btoa(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+const ADMIN_HEADERS = { "x-robots-tag": "noindex, nofollow", "cache-control": "no-store" };
+
+async function adminRoute(request: Request, env: Env, url: URL, base: string, sub: string): Promise<Response> {
+  if (sub === "/moderate") {
+    // A form POST from the page (never a GET link, so nothing changes by just opening a URL).
+    if (request.method !== "POST") return err("not_found", 404);
+    const form = await request.formData().catch(() => null);
+    const action = String(form?.get("action") ?? "");
+    const rid = Number(form?.get("report"));
+    const ok = ["dismiss", "delete", "ban"].includes(action) && Number.isInteger(rid) && rid > 0 && (await moderate(env, action, rid));
+    return new Response(null, { status: 303, headers: { ...ADMIN_HEADERS, location: `${base}${ok ? "" : "?failed=1"}` } });
+  }
+  if (request.method !== "GET") return err("not_found", 404);
+  if (sub === "/crash") {
+    const r = json({ reports: await crashDetail(env, url.searchParams.get("m") ?? "") });
+    r.headers.set("x-robots-tag", "noindex, nofollow");
+    return r;
+  }
+  const s = await stats(env);
+  const reports = await openReports(env);
+  if (sub === "/json") {
+    const r = json({ ...s, reports });
+    r.headers.set("x-robots-tag", "noindex, nofollow");
+    return r;
+  }
+  return new Response(statsPage(s, reports, base), {
+    headers: {
+      ...SECURITY_HEADERS, ...ADMIN_HEADERS, "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    },
+  });
 }
 
 function tooMany(): Response {

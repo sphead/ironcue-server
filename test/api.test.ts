@@ -3,7 +3,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { getPlatformProxy } from "wrangler";
-import { handle, type Env } from "../src/router.ts";
+import { adminToken, handle, type Env } from "../src/router.ts";
 import type { Jwk } from "../src/google.ts";
 
 let proxy: Awaited<ReturnType<typeof getPlatformProxy<Env>>>;
@@ -575,15 +575,26 @@ test("usage pings, crashes, forget and the private numbers page", async () => {
   assert.equal((await post("/v1/t/crash", { install: id, platform: "android", message: "NullPointerException", stack: "at a.b(C.kt:1)" })).status, 200);
   assert.equal((await post("/v1/t/crash", { install: id, platform: "android" })).status, 400);
 
-  const get = (q: string, e: Env) => handle(new Request(`https://api.ironcue.app/v1/admin/stats${q}`), e, { googleKeys: keys, appleKeys: keys, play: null });
-  assert.equal((await get("?key=x", env)).status, 404); // no key configured: the page doesn't exist
+  const get = (path: string, e: Env) => handle(new Request(`https://api.ironcue.app${path}`), e, { googleKeys: keys, appleKeys: keys, play: null });
   const e2 = { ...env, STATS_KEY: "k".repeat(30) };
-  assert.equal((await get("?key=wrong", e2)).status, 404);
-  const page = await get(`?key=${"k".repeat(30)}`, e2);
+  const token = (await adminToken(e2.STATS_KEY))!;
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.ok(!token.includes("kkkk"), "the key never appears in the address");
+  // No key configured, the old address, a wrong token: all the same 404 as any unknown path.
+  const unknown = await (await get("/nothing-here", e2)).text();
+  for (const [path, e] of [[`/a/${token}`, env], [`/v1/admin/stats?key=${"k".repeat(30)}`, e2], [`/a/${"A".repeat(43)}`, e2], ["/a/short", e2], [`/a/${token}x`, e2]] as const) {
+    const r = await get(path, e);
+    assert.equal(r.status, 404, path);
+    assert.equal(await r.text(), unknown);
+  }
+  const page = await get(`/a/${token}`, e2);
   assert.equal(page.status, 200);
+  assert.equal(page.headers.get("x-robots-tag"), "noindex, nofollow");
   const html = await page.text();
   assert.ok(html.includes("Ironcue numbers") && html.includes("NullPointerException"));
-  const j = await handle(new Request("https://api.ironcue.app/v1/admin/stats", { headers: { authorization: `Bearer ${"k".repeat(30)}` } }), e2, { googleKeys: keys, appleKeys: keys, play: null });
+  // Moderation only by POST from the page's forms.
+  assert.equal((await get(`/a/${token}/moderate?action=ban&report=1`, e2)).status, 404);
+  const j = await get(`/a/${token}/json`, e2);
   const s = (await j.json()) as { installs: { android: number }; workouts: { last7: number }; retention: { installs: number; w4: number | null }[] };
   assert.equal(s.installs.android, 1);
   assert.equal(s.workouts.last7, 1);
@@ -659,12 +670,17 @@ test("public profile, posts, follow, like, block, report and moderation", async 
   assert.ok(!hidden.posts.some((p) => p.id === postId));
 
   const e2 = { ...env, STATS_KEY: "m".repeat(30) };
-  const admin = (q: string) => handle(new Request(`https://api.ironcue.app/v1/admin/stats?key=${"m".repeat(30)}${q}`), e2, { googleKeys: keys, appleKeys: keys, play: null });
-  const html = await (await admin("")).text();
-  assert.ok(html.includes("Reports to review") && html.includes("lifter_a"));
-  const j = (await (await handle(new Request("https://api.ironcue.app/v1/admin/stats", { headers: { authorization: `Bearer ${"m".repeat(30)}` } }), e2, { googleKeys: keys, appleKeys: keys, play: null })).json()) as { reports: { id: number }[] };
-  const back = await admin(`&moderate=dismiss&report=${j.reports[0].id}`);
+  const base = `https://api.ironcue.app/a/${(await adminToken(e2.STATS_KEY))!}`;
+  const deps = { googleKeys: keys, appleKeys: keys, play: null };
+  const html = await (await handle(new Request(base), e2, deps)).text();
+  assert.ok(html.includes("Reports to review") && html.includes("lifter_a") && html.includes('method="post"'));
+  const j = (await (await handle(new Request(`${base}/json`), e2, deps)).json()) as { reports: { id: number }[] };
+  const form = new FormData();
+  form.set("action", "dismiss");
+  form.set("report", String(j.reports[0].id));
+  const back = await handle(new Request(`${base}/moderate`, { method: "POST", body: form }), e2, deps);
   assert.equal(back.status, 303);
+  assert.equal(back.headers.get("location"), new URL(base).pathname);
   const shown = (await (await call("GET", "/v1/social/feed?kind=discover", { token: c })).json()) as Feed;
   assert.ok(shown.posts.some((p) => p.id === postId), "dismissing the report shows the post again");
 
