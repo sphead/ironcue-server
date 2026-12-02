@@ -246,6 +246,12 @@ export function cleanSummary(raw: Record<string, unknown>): Record<string, unkno
         return { name: cleanText(e.name, 60), sets: Math.round(num(e.sets, 0, 50)), ...(reps > 0 ? { reps } : {}), best: cleanText(e.best, 24) };
       }),
     records: records.filter((r): r is string => typeof r === "string").map((r) => cleanText(r, 100)),
+    // For the post's story line: change vs the last similar workout, and the main muscles (fixed keys only).
+    ...(typeof raw.changePct === "number" && Number.isInteger(raw.changePct) && Math.abs(raw.changePct) <= 500 ? { changePct: raw.changePct } : {}),
+    muscles: (Array.isArray(raw.muscles) ? raw.muscles.slice(0, 4) : [])
+      .filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && typeof m.key === "string" && /^[a-z_]{2,20}$/.test(m.key))
+      .map((m) => ({ key: m.key as string, sets: Math.round(num(m.sets, 0, 100)) }))
+      .filter((m) => m.sets > 0),
   };
 }
 
