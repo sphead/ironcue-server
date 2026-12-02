@@ -4,7 +4,7 @@ import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
-import { board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
+import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage } from "./telemetry.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
@@ -504,6 +504,13 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const sc = url.searchParams.get("scope");
       const scope: Scope = sc === "following" || sc === "gym" || sc === "level" ? sc : "everyone";
       return json(await board(env, auth.user.id, kind, scope));
+    }
+    case "GET /v1/social/activity": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SEARCH, `activity:${auth.user.id}`))) return tooMany();
+      const since = Number(url.searchParams.get("since"));
+      return json({ items: await activity(env, auth.user.id, Number.isFinite(since) && since > 0 ? since : null), now: Date.now() });
     }
     case "PUT /v1/social/stats": {
       const auth = await authenticate(env, request);

@@ -848,6 +848,24 @@ test("community: search, suggestions, boards, challenges, privacy and validation
   const rs = (await (await call("GET", "/v1/social/search?q=push&kind=routines", { token: c })).json()) as { routines: Array<{ name: string; by: string }> };
   assert.deepEqual(rs.routines.map((r) => r.by), ["maya_r"]);
 
+  // Activity inbox: followers, likes grouped per post, badges, posts from people you follow; blocked people never appear.
+  await call("PUT", `/v1/social/likes/${posted.id}`, { token: b });
+  await call("PUT", `/v1/social/likes/${posted.id}`, { token: c });
+  await call("POST", "/v1/social/follow", { token: c, body: { username: "maya_r" } });
+  type Act = { items: Array<{ kind: string; username?: string; count?: number; names?: string[] }> };
+  const act = (await (await call("GET", "/v1/social/activity", { token: a })).json()) as Act;
+  const likesItem = act.items.find((i) => i.kind === "likes")!;
+  assert.equal(likesItem.count, 2);
+  assert.ok(act.items.some((i) => i.kind === "follow" && i.username === "lea_p"));
+  assert.ok(!JSON.stringify(act).includes("user_id"));
+  await call("POST", "/v1/social/block", { token: a, body: { username: "lea_p" } });
+  const act2 = (await (await call("GET", "/v1/social/activity", { token: a })).json()) as Act;
+  assert.ok(!act2.items.some((i) => i.username === "lea_p"));
+  assert.equal(act2.items.find((i) => i.kind === "likes")!.count, 1, "a blocked person's like isn't shown");
+  const fromB = (await (await call("GET", "/v1/social/activity", { token: b })).json()) as Act;
+  assert.ok(fromB.items.some((i) => i.kind === "post" && i.username === "maya_r"));
+  assert.equal((await call("GET", "/v1/social/activity")).status, 401);
+
   // Deleting the profile removes stats and challenge entries too.
   await call("DELETE", "/v1/social/profile", { token: a });
   const gone = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM social_stats WHERE user_id = u.id) + (SELECT COUNT(*) FROM challenge_members WHERE user_id = u.id) AS n FROM users u JOIN identities i ON i.user_id = u.id WHERE i.subject = 'com-a'").first<{ n: number }>();

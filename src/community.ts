@@ -273,3 +273,58 @@ export async function putProgress(env: Env, me: string, raw: unknown): Promise<v
     ).bind(id, me, progress, now, CHALLENGES[c.kind]).run();
   }
 }
+
+// ---------------------------------------------------------------- activity inbox
+
+export type ActivityItem =
+  | { kind: "follow"; username: string; displayName: string; at: number }
+  | { kind: "likes"; postId: string; title: string; count: number; names: string[]; at: number }
+  | { kind: "badge"; challengeId: string; at: number }
+  | { kind: "post"; postId: string; username: string; displayName: string; title: string; at: number };
+
+const ACTIVITY_DAYS = 30;
+
+/**
+ * What happened for you lately, newest first: new followers, likes on your posts (grouped per post),
+ * challenge badges, and posts from people you follow (last 7 days). Built from existing data;
+ * people who are private, banned or blocked either way never appear.
+ */
+export async function activity(env: Env, me: string, since: number | null): Promise<ActivityItem[]> {
+  const now = Date.now();
+  const from = Math.max(since ?? 0, now - ACTIVITY_DAYS * DAY);
+  const visible = (col: string) => `pr.public = 1 AND pr.banned = 0 AND ${NOT_BLOCKED(col)}`;
+  const out: ActivityItem[] = [];
+
+  const follows = (await env.DB.prepare(
+    `SELECT pr.username, pr.display_name, f.created_at FROM follows f JOIN profiles pr ON pr.user_id = f.follower_id ` +
+      `WHERE f.followee_id = ?1 AND f.created_at > ?2 AND ${visible("f.follower_id")} ORDER BY f.created_at DESC LIMIT 30`,
+  ).bind(me, from).all<{ username: string; display_name: string; created_at: number }>()).results;
+  for (const r of follows) out.push({ kind: "follow", username: r.username, displayName: r.display_name, at: r.created_at });
+
+  const likes = (await env.DB.prepare(
+    `SELECT p.id, p.data, l.created_at, pr.display_name FROM likes l JOIN posts p ON p.id = l.post_id JOIN profiles pr ON pr.user_id = l.user_id ` +
+      `WHERE p.user_id = ?1 AND l.user_id <> ?1 AND l.created_at > ?2 AND ${visible("l.user_id")} ORDER BY l.created_at DESC LIMIT 200`,
+  ).bind(me, from).all<{ id: string; data: string; created_at: number; display_name: string }>()).results;
+  const byPost = new Map<string, { title: string; count: number; names: string[]; at: number }>();
+  for (const r of likes) {
+    const g = byPost.get(r.id) ?? { title: String((JSON.parse(r.data) as { title?: unknown }).title ?? ""), count: 0, names: [], at: r.created_at };
+    g.count++;
+    if (g.names.length < 2) g.names.push(r.display_name);
+    byPost.set(r.id, g);
+  }
+  for (const [postId, g] of byPost) out.push({ kind: "likes", postId, ...g });
+
+  const badges = (await env.DB.prepare("SELECT challenge_id, done_at FROM challenge_members WHERE user_id = ? AND done_at > ? ORDER BY done_at DESC LIMIT 12")
+    .bind(me, from).all<{ challenge_id: string; done_at: number }>()).results;
+  for (const r of badges) out.push({ kind: "badge", challengeId: r.challenge_id, at: r.done_at });
+
+  const posts = (await env.DB.prepare(
+    `SELECT p.id, p.data, p.created_at, pr.username, pr.display_name FROM posts p JOIN profiles pr ON pr.user_id = p.user_id ` +
+      `WHERE p.user_id IN (SELECT followee_id FROM follows WHERE follower_id = ?1) AND p.hidden = 0 AND p.created_at > ?2 AND ${visible("p.user_id")} ` +
+      "ORDER BY p.created_at DESC LIMIT 20",
+  ).bind(me, Math.max(from, now - 7 * DAY)).all<{ id: string; data: string; created_at: number; username: string; display_name: string }>()).results;
+  for (const r of posts) {
+    out.push({ kind: "post", postId: r.id, username: r.username, displayName: r.display_name, title: String((JSON.parse(r.data) as { title?: unknown }).title ?? ""), at: r.created_at });
+  }
+  return out.sort((a, b) => b.at - a.at).slice(0, 60);
+}
