@@ -28,5 +28,8 @@
     "wrangler": "^4.168.0"
   },
   "private": true,
-  "type": "module"
+  "type": "module",
+  "overrides": {
+    "ws": "^8.23.1"
+  }
 }
