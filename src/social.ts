@@ -221,7 +221,8 @@ export async function follow(env: Env, me: string, username: unknown, on: boolea
 }
 
 export async function like(env: Env, me: string, postId: string, on: boolean): Promise<boolean> {
-  const p = await env.DB.prepare(`SELECT p.id FROM posts p JOIN profiles pr ON pr.user_id = p.user_id WHERE p.id = ?2 AND ${VISIBLE}`).bind(me, postId).first();
+  // You can't like your own post (the apps hide the button; the server enforces it).
+  const p = await env.DB.prepare(`SELECT p.id FROM posts p JOIN profiles pr ON pr.user_id = p.user_id WHERE p.id = ?2 AND p.user_id <> ?1 AND ${VISIBLE}`).bind(me, postId).first();
   if (!p) return false;
   if (on) await env.DB.prepare("INSERT OR IGNORE INTO likes (post_id, user_id, created_at) VALUES (?, ?, ?)").bind(postId, me, Date.now()).run();
   else await env.DB.prepare("DELETE FROM likes WHERE post_id = ? AND user_id = ?").bind(postId, me).run();
