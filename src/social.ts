@@ -35,16 +35,16 @@ const LINK = /(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|app|co|me|ly|gg|t
 
 export interface Profile {
   username: string; displayName: string; public: boolean;
-  discoverable: boolean; onBoards: boolean; showProgram: boolean; gym: string | null;
+  discoverable: boolean; onBoards: boolean; showProgram: boolean; allowCopy: boolean; gym: string | null;
 }
 
 export async function getProfile(env: Env, userId: string): Promise<Profile | null> {
-  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, gym_enc FROM profiles WHERE user_id = ?").bind(userId)
-    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; gym_enc: string | null }>();
+  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, allow_copy, gym_enc FROM profiles WHERE user_id = ?").bind(userId)
+    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; allow_copy: number; gym_enc: string | null }>();
   if (!r) return null;
   return {
     username: r.username, displayName: r.display_name, public: r.public === 1,
-    discoverable: r.discoverable === 1, onBoards: r.on_boards === 1, showProgram: r.show_program === 1,
+    discoverable: r.discoverable === 1, onBoards: r.on_boards === 1, showProgram: r.show_program === 1, allowCopy: r.allow_copy === 1,
     gym: await openGym(env, userId, r.gym_enc),
   };
 }
@@ -74,20 +74,21 @@ export async function setProfile(env: Env, userId: string, body: Record<string, 
     gymHash = await gymTag(env, gym);
     if (!gymEnc || !gymHash) return { ok: false, error: "gym_unavailable" };
   }
-  const prev = await env.DB.prepare("SELECT banned, discoverable, on_boards, show_program FROM profiles WHERE user_id = ?").bind(userId)
-    .first<{ banned: number; discoverable: number; on_boards: number; show_program: number }>();
+  const prev = await env.DB.prepare("SELECT banned, discoverable, on_boards, show_program, allow_copy FROM profiles WHERE user_id = ?").bind(userId)
+    .first<{ banned: number; discoverable: number; on_boards: number; show_program: number; allow_copy: number }>();
   const discoverable = bool(body.discoverable, prev ? prev.discoverable === 1 : true);
   const onBoards = bool(body.onBoards, prev ? prev.on_boards === 1 : false);
   const showProgram = bool(body.showProgram, prev ? prev.show_program === 1 : true);
+  const allowCopy = bool(body.allowCopy, prev ? prev.allow_copy === 1 : true);
   const taken = await env.DB.prepare("SELECT user_id FROM profiles WHERE username = ?").bind(username).first<{ user_id: string }>();
   if (taken && taken.user_id !== userId) return { ok: false, error: "username_taken" };
   const isPublic = pub && !prev?.banned;
   await env.DB.batch([
     env.DB.prepare(
-      "INSERT INTO profiles (user_id, username, display_name, public, created_at, discoverable, on_boards, show_program, gym_enc, gym_tag) " +
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(user_id) DO UPDATE SET username = ?2, display_name = ?3, public = ?4, " +
-        "discoverable = ?6, on_boards = ?7, show_program = ?8, gym_enc = ?9, gym_tag = ?10",
-    ).bind(userId, username, displayName, isPublic ? 1 : 0, Date.now(), discoverable ? 1 : 0, onBoards ? 1 : 0, showProgram ? 1 : 0, gymEnc, gymHash),
+      "INSERT INTO profiles (user_id, username, display_name, public, created_at, discoverable, on_boards, show_program, gym_enc, gym_tag, allow_copy) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(user_id) DO UPDATE SET username = ?2, display_name = ?3, public = ?4, " +
+        "discoverable = ?6, on_boards = ?7, show_program = ?8, gym_enc = ?9, gym_tag = ?10, allow_copy = ?11",
+    ).bind(userId, username, displayName, isPublic ? 1 : 0, Date.now(), discoverable ? 1 : 0, onBoards ? 1 : 0, showProgram ? 1 : 0, gymEnc, gymHash, allowCopy ? 1 : 0),
     // Turning a choice off removes what it allowed, right away.
     env.DB.prepare(
       "UPDATE social_stats SET streak = CASE WHEN ?2 THEN streak ELSE 0 END, improve_pct = CASE WHEN ?2 THEN improve_pct ELSE NULL END, " +
@@ -95,7 +96,7 @@ export async function setProfile(env: Env, userId: string, body: Record<string, 
         "WHERE user_id = ?1",
     ).bind(userId, onBoards ? 1 : 0, discoverable ? 1 : 0),
   ]);
-  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, gym: gym || null } };
+  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, allowCopy, gym: gym || null } };
 }
 
 /** Turning the public profile off removes it, your posts, likes and follows. */
@@ -137,17 +138,22 @@ export async function deletePost(env: Env, userId: string, postId: string): Prom
   ]);
 }
 
-interface PostRow { id: string; user_id: string; username: string; display_name: string; data: string; caption: string; created_at: number; likes: number; liked: number }
+interface PostRow { id: string; user_id: string; username: string; display_name: string; data: string; caption: string; created_at: number; likes: number; liked: number; allow_copy: number }
 
 function shape(r: PostRow, me: string) {
+  const mine = r.user_id === me;
+  const workout = JSON.parse(r.data) as { exercises?: Array<Record<string, unknown>> };
+  // Copying off: others never receive the sets × reps a copy would need (enforced here, not just hidden in the app).
+  const copyable = mine || r.allow_copy === 1;
+  if (!copyable && Array.isArray(workout.exercises)) workout.exercises = workout.exercises.map(({ reps: _reps, ...e }) => e);
   return {
-    id: r.id, username: r.username, displayName: r.display_name, mine: r.user_id === me,
-    caption: r.caption, createdAt: r.created_at, likes: r.likes, liked: r.liked === 1, workout: JSON.parse(r.data),
+    id: r.id, username: r.username, displayName: r.display_name, mine, copyable: copyable && !mine,
+    caption: r.caption, createdAt: r.created_at, likes: r.likes, liked: r.liked === 1, workout,
   };
 }
 
 const POST_SELECT =
-  "SELECT p.id, p.user_id, pr.username, pr.display_name, p.data, p.caption, p.created_at, " +
+  "SELECT p.id, p.user_id, pr.username, pr.display_name, pr.allow_copy, p.data, p.caption, p.created_at, " +
   "(SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) AS likes, " +
   "EXISTS(SELECT 1 FROM likes l WHERE l.post_id = p.id AND l.user_id = ?1) AS liked " +
   "FROM posts p JOIN profiles pr ON pr.user_id = p.user_id ";
@@ -160,7 +166,8 @@ export async function feedPosts(env: Env, me: string, kind: "following" | "disco
   const cut = before ?? Date.now() + 1;
   const who = kind === "following"
     ? "AND (p.user_id = ?1 OR p.user_id IN (SELECT followee_id FROM follows WHERE follower_id = ?1)) "
-    : "";
+    // Discover is for finding people: only those who chose to be findable (and yourself).
+    : "AND (p.user_id = ?1 OR pr.discoverable = 1) ";
   const rows = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} ${who} AND p.created_at < ?2 ORDER BY p.created_at DESC LIMIT ${PAGE}`)
     .bind(me, cut).all<PostRow>()).results;
   return rows.map((r) => shape(r, me));

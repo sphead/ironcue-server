@@ -268,7 +268,8 @@ export async function putProgress(env: Env, me: string, raw: unknown): Promise<v
     if (!c || n === null) continue;
     const progress = Math.min(n, PER_DAY[c.kind] * m.day);
     await env.DB.prepare(
-      "UPDATE challenge_members SET progress = ?3, updated_at = ?4, done_at = CASE WHEN done_at IS NULL AND ?3 >= ?5 THEN ?4 ELSE done_at END " +
+      // Deleting workouts can drop you back under the target: the badge waits until you reach it again.
+      "UPDATE challenge_members SET progress = ?3, updated_at = ?4, done_at = CASE WHEN ?3 < ?5 THEN NULL WHEN done_at IS NULL THEN ?4 ELSE done_at END " +
         "WHERE challenge_id = ?1 AND user_id = ?2",
     ).bind(id, me, progress, now, CHALLENGES[c.kind]).run();
   }

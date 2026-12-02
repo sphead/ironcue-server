@@ -264,8 +264,14 @@ export async function putActivity(env: Env, userId: string, summary: Record<stri
     .run();
 }
 
+/** A workout was deleted in the app: its crew summary and its public post (with its likes) go too. Reports stay for review. */
 export async function deleteActivity(env: Env, userId: string, key: string): Promise<void> {
-  await env.DB.prepare("DELETE FROM activity WHERE user_id = ? AND key = ?").bind(userId, key).run();
+  const startedAt = Number(key);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM activity WHERE user_id = ? AND key = ?").bind(userId, key),
+    env.DB.prepare("DELETE FROM likes WHERE post_id IN (SELECT id FROM posts WHERE user_id = ? AND started_at = ?)").bind(userId, startedAt),
+    env.DB.prepare("DELETE FROM posts WHERE user_id = ? AND started_at = ?").bind(userId, startedAt),
+  ]);
 }
 
 /** Your own and your crew's summaries, newest first. */

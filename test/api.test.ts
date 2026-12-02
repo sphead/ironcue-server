@@ -866,6 +866,37 @@ test("community: search, suggestions, boards, challenges, privacy and validation
   assert.ok(fromB.items.some((i) => i.kind === "post" && i.username === "maya_r"));
   assert.equal((await call("GET", "/v1/social/activity")).status, 401);
 
+  // "Let people copy my workouts" off: others get no reps and copyable=false; the owner still sees everything.
+  type FeedPost = { id: string; copyable: boolean; workout: { exercises: Array<{ reps?: number }> } };
+  const pageOf = async (t: string) => (await (await call("GET", "/v1/social/users/maya_r", { token: t })).json()) as { posts: FeedPost[] };
+  assert.equal((await pageOf(b)).posts.find((x) => x.id === posted.id)!.copyable, true);
+  assert.equal((await prof(a, { username: "maya_r", displayName: "Maya", gym: "Downtown Fitness", onBoards: true, allowCopy: false })).status, 200);
+  const noCopy = (await pageOf(b)).posts.find((x) => x.id === posted.id)!;
+  assert.equal(noCopy.copyable, false);
+  assert.equal(noCopy.workout.exercises[0].reps, undefined, "reps are not sent when copying is off");
+  assert.equal((await pageOf(a)).posts.find((x) => x.id === posted.id)!.workout.exercises[0].reps, 6, "the owner still sees them");
+  await prof(a, { username: "maya_r", displayName: "Maya", gym: "Downtown Fitness", onBoards: true, allowCopy: true });
+
+  // Discover only shows people who chose to be findable.
+  await call("POST", "/v1/social/posts", { token: hidden, body: { summary: { ...workout, startedAt: Date.now() - 7_200_000 } } });
+  type Feed2 = { posts: Array<{ username: string }> };
+  const disc = (await (await call("GET", "/v1/social/feed?kind=discover", { token: b })).json()) as Feed2;
+  assert.ok(!disc.posts.some((x) => x.username === "secret_sam"));
+
+  // Deleting the workout in the app removes its post (and its likes) with the crew summary.
+  assert.equal((await call("DELETE", `/v1/activity/${workout.startedAt}`, { token: a })).status, 200);
+  assert.ok(!(await pageOf(b)).posts.some((x) => x.id === posted.id));
+  const leftLikes = await env.DB.prepare("SELECT COUNT(*) AS n FROM likes WHERE post_id = ?").bind(posted.id).first<{ n: number }>();
+  assert.equal(leftLikes!.n, 0);
+
+  // Challenge badge goes away again if deleted workouts drop the count under the target this month.
+  if (day >= 4) {
+    await call("PUT", "/v1/social/stats", { token: a, body: { challenges: { [w.id]: 12 } } });
+    assert.equal(((await (await call("GET", "/v1/social/challenges", { token: a })).json()) as Ch).badges.length, 1);
+    await call("PUT", "/v1/social/stats", { token: a, body: { challenges: { [w.id]: 11 } } });
+    assert.equal(((await (await call("GET", "/v1/social/challenges", { token: a })).json()) as Ch).badges.length, 0);
+  }
+
   // Deleting the profile removes stats and challenge entries too.
   await call("DELETE", "/v1/social/profile", { token: a });
   const gone = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM social_stats WHERE user_id = u.id) + (SELECT COUNT(*) FROM challenge_members WHERE user_id = u.id) AS n FROM users u JOIN identities i ON i.user_id = u.id WHERE i.subject = 'com-a'").first<{ n: number }>();
