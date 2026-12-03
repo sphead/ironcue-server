@@ -75,7 +75,7 @@ export async function putStats(env: Env, me: string, accountCreatedAt: number, b
 
 // ---------------------------------------------------------------- search
 
-export interface PersonHit { username: string; displayName: string; level: number | null; isFollowing: boolean }
+export interface PersonHit { username: string; displayName: string; level: number | null; isFollowing: boolean; official: boolean }
 
 /** A search query: lowercase letters, digits, dot, underscore, space; leading @ dropped; 2–30 characters. */
 export function cleanQuery(raw: string | null): string | null {
@@ -88,12 +88,12 @@ export async function searchPeople(env: Env, me: string, q: string): Promise<Per
   // Exact gym name also matches (through its keyed hash; the name itself is never searched in the clear).
   const gt = (await gymTag(env, q)) ?? "";
   const rows = (await env.DB.prepare(
-    "SELECT pr.username, pr.display_name, s.level, EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ?1 AND f.followee_id = pr.user_id) AS following " +
+    "SELECT pr.username, pr.display_name, pr.official, s.level, EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ?1 AND f.followee_id = pr.user_id) AS following " +
       `FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE ${FINDABLE} ` +
       "AND (instr(lower(pr.username), ?2) > 0 OR instr(lower(pr.display_name), ?2) > 0 OR (?3 <> '' AND pr.gym_tag = ?3)) " +
       "ORDER BY (lower(pr.username) = ?2) DESC, (substr(lower(pr.username), 1, length(?2)) = ?2) DESC, pr.username LIMIT ?4",
-  ).bind(me, q, gt, LIMIT).all<{ username: string; display_name: string; level: number | null; following: number }>()).results;
-  return rows.map((r) => ({ username: r.username, displayName: r.display_name, level: r.level ?? null, isFollowing: r.following === 1 }));
+  ).bind(me, q, gt, LIMIT).all<{ username: string; display_name: string; official: number; level: number | null; following: number }>()).results;
+  return rows.map((r) => ({ username: r.username, displayName: r.display_name, level: r.level ?? null, isFollowing: r.following === 1, official: r.official === 1 }));
 }
 
 export async function searchRoutines(env: Env, me: string, q: string) {
@@ -110,8 +110,8 @@ export async function searchRoutines(env: Env, me: string, q: string) {
 
 // ---------------------------------------------------------------- suggestions
 
-export type Reason = "crew" | "program" | "gym" | "friends" | "level";
-export interface Suggestion { username: string; displayName: string; level: number | null; reason: Reason; programId?: string; count?: number }
+export type Reason = "official" | "crew" | "program" | "gym" | "friends" | "level" | "active";
+export interface Suggestion { username: string; displayName: string; level: number | null; reason: Reason; programId?: string; count?: number; official?: boolean }
 
 const bits = (n: number) => { let c = 0; for (let x = n; x; x &= x - 1) c++; return c; };
 
@@ -130,12 +130,15 @@ export async function suggestions(env: Env, me: string): Promise<Suggestion[]> {
       seen.add(r.user_id);
       out.push({
         username: r.username, displayName: r.display_name, level: r.level ?? null, reason,
+        ...(reason === "official" ? { official: true } : {}),
         ...(reason === "program" && r.program_id ? { programId: r.program_id } : {}),
         ...(reason === "friends" ? { count: r.n ?? 1 } : {}),
       });
     }
   };
 
+  // The official Ironcue account first (weekly tips and news), if you don't follow it yet.
+  add((await env.DB.prepare(`${SEL} WHERE ${NEW} AND pr.official = 1 LIMIT 1`).bind(me).all<Row>()).results, "official");
   const crew = (await crewMateIds(env, me)).slice(0, 50);
   if (crew.length) {
     add((await env.DB.prepare(`${SEL} WHERE ${NEW} AND pr.user_id IN (${crew.map((_, i) => `?${i + 2}`).join(",")}) LIMIT 10`)
@@ -161,6 +164,14 @@ export async function suggestions(env: Env, me: string): Promise<Suggestion[]> {
     ).bind(me, mine.experience, mine.level - 3, mine.level + 3, Date.now() - 30 * DAY).all<Row>()).results;
     // Training days are matched here and never sent to anyone.
     add(rows.filter((r) => bits((r.days ?? 0) & (mine.days ?? 0)) >= 2), "level");
+  }
+  // Day one (nothing to match on yet): people who post often and others follow, so there's always someone to pick.
+  if (out.length < 6) {
+    add((await env.DB.prepare(
+      `SELECT pr.user_id, pr.username, pr.display_name, s.level, (SELECT COUNT(*) FROM follows f WHERE f.followee_id = pr.user_id) AS n ` +
+        `FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE ${NEW} ` +
+        "AND EXISTS (SELECT 1 FROM posts p WHERE p.user_id = pr.user_id AND p.hidden = 0 AND p.created_at > ?2) ORDER BY n DESC, pr.created_at LIMIT 10",
+    ).bind(me, Date.now() - 14 * DAY).all<Row>()).results, "active");
   }
   return out;
 }

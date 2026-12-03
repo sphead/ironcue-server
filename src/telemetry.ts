@@ -133,7 +133,42 @@ const pct = (a: number | null, n: number) => (a == null ? "–" : n ? `${a} (${M
 /** A small private dashboard page (opened with the stats key). */
 export interface OpenReport { id: number; reason: string; at: number; postId: string | null; username: string | null; caption: string | null; hidden: number | null; banned: number | null; openForUser: number }
 
-export function statsPage(s: Stats, reports: OpenReport[] = [], base = ""): string {
+/** The official account, tips and invite codes, for the admin page. */
+export interface AdminExtra {
+  official: { username: string; previous: string | null } | null;
+  tips: { nextTip: number | null; nextText: string | null; nextAt: number | null; lastPosted: number | null };
+  invites: { codes: Record<string, { free: number; total: number }>; joined: number; qualified: number; rewardsWaiting: number };
+  notice?: string;
+}
+
+function extraHtml(x: AdminExtra, base: string): string {
+  const form = (path: string, inner: string) => `<form method="post" action="${esc(base)}${path}">${inner}</form>`;
+  const ny = (t: number) => new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" }).format(new Date(t));
+  const off = x.official
+    ? `<p>Official account: <b>@${esc(x.official.username)}</b>${x.official.previous ? ` (was @${esc(x.official.previous)})` : ""}. ` +
+      `It shows the checkmark, its posts and tips, and the official tools in the app.</p>` +
+      form("/official", `<input type="hidden" name="action" value="remove"><button class="b" type="submit">Remove official</button>`)
+    : `<p>No official account yet. Create a public profile in the app with any username, then enter it here. It becomes <b>@ironcue</b>.</p>` +
+      form("/official", `<input type="hidden" name="action" value="make"><input name="username" placeholder="username" required pattern="[A-Za-z0-9_.]{3,20}"> <button class="b" type="submit">Make official</button>`);
+  const t = x.tips;
+  const tips = !x.official
+    ? "<p>Tips start once there is a public official account.</p>"
+    : `<p>Next tip: <b>#${t.nextTip ?? "–"}</b> ${t.nextText ? `"${esc(t.nextText)}"` : ""}<br>` +
+      `${t.nextAt ? `Goes out ${esc(ny(t.nextAt))} (New York time).` : "Planned at the start of next week (random day, 9:00–19:00 New York time)."} ` +
+      `${t.lastPosted ? `Last posted: #${t.lastPosted}.` : "None posted yet."}</p><p class="n">The official account can skip upcoming tips in the app.</p>`;
+  const c = (p: string) => x.invites.codes[p] ?? { free: 0, total: 0 };
+  const inv = `<div class="g">` +
+    `<div class="c"><div class="l">iPhone codes left</div><div class="v">${c("ios").free}</div><div class="s">of ${c("ios").total} uploaded</div></div>` +
+    `<div class="c"><div class="l">Android codes left</div><div class="v">${c("android").free}</div><div class="s">of ${c("android").total} uploaded</div></div>` +
+    `<div class="c"><div class="l">Friends joined</div><div class="v">${x.invites.joined}</div><div class="s">${x.invites.qualified} qualified</div></div>` +
+    `<div class="c"><div class="l">Waiting for a code</div><div class="v">${x.invites.rewardsWaiting}</div><div class="s">they get one as soon as codes are added</div></div></div>` +
+    `<p class="n">Add 2-week codes, one per line: Apple offer codes (App Store Connect) and Google Play promo codes.</p>` +
+    form("/codes", `<input type="hidden" name="platform" value="ios"><textarea name="codes" rows="3" style="width:100%" placeholder="iPhone offer codes"></textarea><button class="b" type="submit">Add iPhone codes</button>`) +
+    form("/codes", `<input type="hidden" name="platform" value="android"><textarea name="codes" rows="3" style="width:100%" placeholder="Google Play promo codes"></textarea><button class="b" type="submit">Add Android codes</button>`);
+  return `${x.notice ? `<p class="c">${esc(x.notice)}</p>` : ""}<h2>Official account</h2>${off}<h2>Weekly tips</h2>${tips}<h2>Invites and reward codes</h2>${inv}`;
+}
+
+export function statsPage(s: Stats, reports: OpenReport[] = [], base = "", extra?: AdminExtra): string {
   const btn = (r: OpenReport, action: string, label: string) =>
     `<form method="post" action="${esc(base)}/moderate" style="display:inline"><input type="hidden" name="action" value="${action}">` +
     `<input type="hidden" name="report" value="${r.id}"><button class="b" type="submit">${label}</button></form>`;
@@ -145,12 +180,13 @@ export function statsPage(s: Stats, reports: OpenReport[] = [], base = ""): stri
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Ironcue numbers</title>
 <style>body{font:15px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#14161a}main{max-width:860px;margin:auto;padding:20px}h1{font-size:22px}h2{font-size:16px;margin-top:28px}
 .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}.c{background:#fff;border:1px solid #e3e6eb;border-radius:14px;padding:14px}.l{color:#667;font-size:12px;text-transform:uppercase;letter-spacing:.04em}.v{font-size:26px;font-weight:700;margin-top:4px}.s{color:#667;font-size:13px}
-table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e3e6eb;border-radius:14px;overflow:hidden}td,th{padding:8px 10px;border-bottom:1px solid #eef0f3;text-align:left;font-size:14px}th{color:#667;font-weight:600}.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-word}p.n{color:#667;font-size:13px}a.b{display:inline-block;margin:2px 0;padding:4px 8px;border:1px solid #c9d1dc;border-radius:8px;color:#14161a;text-decoration:none;font-size:13px}</style></head><body><main>
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e3e6eb;border-radius:14px;overflow:hidden}td,th{padding:8px 10px;border-bottom:1px solid #eef0f3;text-align:left;font-size:14px}th{color:#667;font-weight:600}.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-word}p.n{color:#667;font-size:13px}button.b,a.b{display:inline-block;margin:2px 0;padding:4px 8px;border:1px solid #c9d1dc;border-radius:8px;color:#14161a;text-decoration:none;font-size:13px}</style></head><body><main>
 <h1>Ironcue numbers</h1>
 <div class="g">${card("Installs", s.installs.total, `Android ${s.installs.android} · iPhone ${s.installs.ios} · +${s.installs.last7} this week`)}${card("Accounts", s.accounts.total, `+${s.accounts.last7} this week`)}${card("Active", s.active.last7, `this week · ${s.active.today} today · ${s.active.last30} in 30 days`)}${card("Workouts logged", s.workouts.last7, `this week · ${s.workouts.last30} in 30 days`)}</div>
 <h2>Do people stay? (by the week they installed)</h2>
 <table><tr><th>Week of</th><th>Installs</th><th>Week 1</th><th>Week 2</th><th>Week 4</th></tr>${ret || '<tr><td colspan="5">No installs yet.</td></tr>'}</table>
 <p class="n">"Week 4" = opened the app 28–34 days after installing. "–" = too early to tell. 30% or more at week 4 is a good sign.</p>
+${extra ? extraHtml(extra, base) : ""}
 <h2>Reports to review (${reports.length})</h2>
 <table><tr><th>When (UTC)</th><th>User</th><th>Reason</th><th>Post</th><th>Action</th></tr>${rep || '<tr><td colspan="5">Nothing to review.</td></tr>'}</table>
 <p class="n">Apple asks that reports are acted on within 24 hours. A post is hidden automatically after 3 reports until you review it.</p>

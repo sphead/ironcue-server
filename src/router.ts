@@ -6,7 +6,10 @@ import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
 import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
-import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage } from "./telemetry.ts";
+import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage, type AdminExtra } from "./telemetry.ts";
+import { announce, makeOfficial, officialId, pin, removeOfficial, sequence, skipTip, tipsView, weekKey } from "./official.ts";
+import { addRewardCodes, claim, finishWorkout, inviteInfo, inviteStats, rewardCode, startWorkout } from "./invites.ts";
+import { TIPS_EN } from "./tips.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
 export interface Env {
@@ -109,7 +112,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
   // ---- private numbers and moderation page, at a secret address: /a/<token>[/json|/crash|/moderate]
   // token = base64url(HMAC-SHA-256(STATS_KEY, "ironcue-admin-v1")): 256 bits, can't be guessed or listed, and the key
   // itself never appears in a URL. Any wrong address gets the same 404 as every unknown path.
-  const adminPath = /^\/a\/([A-Za-z0-9_-]{43})(\/json|\/crash|\/moderate)?$/.exec(url.pathname);
+  const adminPath = /^\/a\/([A-Za-z0-9_-]{43})(\/json|\/crash|\/moderate|\/official|\/codes)?$/.exec(url.pathname);
   if (url.pathname.startsWith("/a/")) {
     if (!(await within(env.RL_AUTH, `admin:${ip}`))) return tooMany();
     const expected = await adminToken(env.STATS_KEY);
@@ -137,7 +140,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     }
     if (kind === "users" && request.method === "GET") {
       if (!(await within(env.RL_SEARCH, `user:${auth.user.id}`))) return tooMany();
-      const page = await userPage(env, auth.user.id, id);
+      const page = await userPage(env, auth.user.id, id, url.searchParams.get("v") === "2");
       return page ? json(page) : err("not_found", 404);
     }
     if (kind === "likes" && (request.method === "PUT" || request.method === "DELETE")) {
@@ -465,7 +468,9 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!auth) return err("unauthorized", 401);
       const kind = url.searchParams.get("kind") === "discover" ? "discover" : "following";
       const before = Number(url.searchParams.get("before"));
-      return json({ posts: await feedPosts(env, auth.user.id, kind, Number.isFinite(before) && before > 0 ? before : null) });
+      // v=2: the app shows official text and tip posts (older apps only get workouts).
+      const allKinds = url.searchParams.get("v") === "2";
+      return json({ posts: await feedPosts(env, auth.user.id, kind, Number.isFinite(before) && before > 0 ? before : null, allKinds) });
     }
     case "POST /v1/social/follow":
     case "POST /v1/social/unfollow":
@@ -549,6 +554,73 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       return body && (await report(env, auth.user.id, body)) ? json({ ok: true }) : err("bad_request", 400);
     }
 
+    // ---- the official account's own tools (only that account gets anything back)
+    case "GET /v1/official": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const v = await tipsView(env, auth.user.id);
+      return v ? json(v) : err("not_found", 404);
+    }
+    case "POST /v1/official/tips/skip": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      if (!body || !(await skipTip(env, auth.user.id, body.tip, body.skip !== false))) return err("not_found", 404);
+      return json((await tipsView(env, auth.user.id))!);
+    }
+    case "POST /v1/official/announce": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `post:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const r = await announce(env, auth.user.id, body?.text);
+      return r.ok ? json({ id: r.id }) : err(r.error, r.error === "not_official" ? 404 : 400);
+    }
+    case "POST /v1/official/pin": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      return body && (await pin(env, auth.user.id, body.postId ?? null)) ? json({ ok: true }) : err("not_found", 404);
+    }
+
+    // ---- invite a friend (rewards: 2-week store codes)
+    case "GET /v1/invite": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json(await inviteInfo(env, auth.user.id));
+    }
+    case "POST /v1/invite/claim": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `code:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const r = await claim(env, auth.user.id, auth.user.created_at, body?.code);
+      return r === "ok" ? json(await inviteInfo(env, auth.user.id)) : err(r, r === "invalid_code" ? 400 : 409);
+    }
+    case "POST /v1/invite/start": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `iw:${auth.user.id}`))) return tooMany();
+      const token = await startWorkout(env, auth.user.id);
+      return token ? json({ token }) : json({ token: null });
+    }
+    case "POST /v1/invite/finish": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `iw:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const r = await finishWorkout(env, auth.user.id, body?.token, body?.sets);
+      return r.ok ? json(r) : err(r.error, r.error === "bad_request" ? 400 : 404);
+    }
+    case "POST /v1/invite/reward": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `reward:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const r = await rewardCode(env, auth.user.id, body?.platform);
+      return r.ok ? json(r) : err(r.error, r.error === "bad_request" ? 400 : r.error === "no_reward" ? 404 : 409);
+    }
+
     // ---- share a routine or program: a short link anyone can open
     case "POST /v1/share": {
       const auth = await authenticate(env, request);
@@ -598,6 +670,24 @@ export async function adminToken(key: string | undefined): Promise<string | null
 const ADMIN_HEADERS = { "x-robots-tag": "noindex, nofollow", "cache-control": "no-store" };
 
 async function adminRoute(request: Request, env: Env, url: URL, base: string, sub: string): Promise<Response> {
+  if (sub === "/official" || sub === "/codes") {
+    if (request.method !== "POST") return err("not_found", 404);
+    const form = await request.formData().catch(() => null);
+    let notice: string;
+    if (sub === "/official") {
+      const action = String(form?.get("action") ?? "");
+      if (action === "make") {
+        const r = await makeOfficial(env, String(form?.get("username") ?? ""));
+        notice = { ok: "made", not_found: "notfound", already_one: "already", not_public: "notpublic" }[r];
+      } else if (action === "remove") {
+        notice = (await removeOfficial(env)) ? "removed" : "failed";
+      } else notice = "failed";
+    } else {
+      const n = await addRewardCodes(env, String(form?.get("platform") ?? ""), String(form?.get("codes") ?? "").slice(0, 100_000));
+      notice = `codes${n}`;
+    }
+    return new Response(null, { status: 303, headers: { ...ADMIN_HEADERS, location: `${base}?n=${encodeURIComponent(notice)}` } });
+  }
   if (sub === "/moderate") {
     // A form POST from the page (never a GET link, so nothing changes by just opening a URL).
     if (request.method !== "POST") return err("not_found", 404);
@@ -620,12 +710,39 @@ async function adminRoute(request: Request, env: Env, url: URL, base: string, su
     r.headers.set("x-robots-tag", "noindex, nofollow");
     return r;
   }
-  return new Response(statsPage(s, reports, base), {
+  return new Response(statsPage(s, reports, base, await adminExtra(env, url.searchParams.get("n"))), {
     headers: {
       ...SECURITY_HEADERS, ...ADMIN_HEADERS, "content-type": "text/html; charset=utf-8",
       "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     },
   });
+}
+
+const NOTICES: Record<string, string> = {
+  made: "Done: the profile is now the official @ironcue account.",
+  notfound: "No public profile with that username.",
+  already: "There is already an official account. Remove it first.",
+  notpublic: "That profile isn't public yet. Turn on its public profile in the app first.",
+  removed: "The official account is a normal profile again.",
+  failed: "That didn't work. Try again.",
+};
+
+async function adminExtra(env: Env, n: string | null): Promise<AdminExtra> {
+  const id = await officialId(env);
+  const prof = id
+    ? await env.DB.prepare("SELECT username, prev_username FROM profiles WHERE user_id = ?").bind(id).first<{ username: string; prev_username: string | null }>()
+    : null;
+  const last = await env.DB.prepare("SELECT tip_id FROM tip_weeks WHERE tip_id IS NOT NULL ORDER BY posted_at DESC LIMIT 1").first<{ tip_id: number }>();
+  const skips = new Set((await env.DB.prepare("SELECT tip_id FROM tip_skips").all<{ tip_id: number }>()).results.map((r) => r.tip_id));
+  const nextTip = sequence(last?.tip_id ?? 0, skips, 1)[0] ?? null;
+  const week = await env.DB.prepare("SELECT slot_at, posted_at FROM tip_weeks WHERE week = ?").bind(weekKey(Date.now())).first<{ slot_at: number; posted_at: number | null }>();
+  const codes = n?.startsWith("codes") ? `Added ${Number(n.slice(5)) || 0} new codes.` : undefined;
+  return {
+    official: prof ? { username: prof.username, previous: prof.prev_username } : null,
+    tips: { nextTip, nextText: nextTip ? TIPS_EN[nextTip - 1] : null, nextAt: week && week.posted_at === null ? week.slot_at : null, lastPosted: last?.tip_id ?? null },
+    invites: await inviteStats(env),
+    notice: codes ?? (n ? NOTICES[n] : undefined),
+  };
 }
 
 function tooMany(): Response {
@@ -638,6 +755,8 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
     env.DB.prepare("DELETE FROM crew_invites WHERE expires_at < ?").bind(now),
     env.DB.prepare("DELETE FROM crew_live WHERE created_at < ?").bind(now - 2 * 86_400_000),
+    // Invite workouts that were started but never finished.
+    env.DB.prepare("DELETE FROM invite_workouts WHERE finished_at IS NULL AND started_at < ?").bind(now - 86_400_000),
   ]);
   await cleanupTelemetry(env);
 }

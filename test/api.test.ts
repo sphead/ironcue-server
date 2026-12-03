@@ -761,7 +761,7 @@ test("community: search, suggestions, boards, challenges, privacy and validation
   type People = { people: Array<Record<string, unknown>> };
   const s1 = (await (await call("GET", "/v1/social/search?q=%40Maya", { token: b })).json()) as People;
   assert.deepEqual(s1.people.map((p) => p.username), ["maya_r"]);
-  assert.deepEqual(Object.keys(s1.people[0]).sort(), ["displayName", "isFollowing", "level", "username"]);
+  assert.deepEqual(Object.keys(s1.people[0]).sort(), ["displayName", "isFollowing", "level", "official", "username"]);
   const s2 = (await (await call("GET", "/v1/social/search?q=sam", { token: b })).json()) as People;
   assert.equal(s2.people.length, 0, "not findable = not in search");
   const s3 = (await (await call("GET", "/v1/social/search?q=%25", { token: b })).json()) as People;

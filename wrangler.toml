@@ -36,9 +36,10 @@ class_name = "LiveSession"
 tag = "v1"
 new_sqlite_classes = ["LiveSession"]
 
-# Nightly clean-up of expired sign-ins, invite codes and old live sessions (07:23 UTC).
+# Nightly clean-up of expired sign-ins, invite codes and old live sessions (07:23 UTC),
+# and an hourly run that posts the official account's weekly tip when its random time comes.
 [triggers]
-crons = ["23 7 * * *"]
+crons = ["23 7 * * *", "17 * * * *"]
 
 # Request limits (per minute, per Cloudflare location).
 [[ratelimits]]
