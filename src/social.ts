@@ -5,6 +5,7 @@ import type { Env } from "./router.ts";
 import { gymTag, normalizeGym, openGym } from "./community.ts";
 import { seal } from "./seal.ts";
 import { cleanText, searchKey } from "./text.ts";
+import { OFFICIAL_USERNAME } from "./official.ts";
 
 export const USERNAME = /^[a-z0-9_.]{3,20}$/;
 const RESERVED = new Set(["admin", "ironcue", "support", "help", "moderator", "official", "staff", "root", "system", "null", "undefined"]);
@@ -36,16 +37,18 @@ const LINK = /(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|io|app|co|me|ly|gg|t
 export interface Profile {
   username: string; displayName: string; public: boolean;
   discoverable: boolean; onBoards: boolean; showProgram: boolean; allowCopy: boolean; gym: string | null;
+  /** The official Ironcue account (set only from the admin page). */
+  official: boolean;
 }
 
 export async function getProfile(env: Env, userId: string): Promise<Profile | null> {
-  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, allow_copy, gym_enc FROM profiles WHERE user_id = ?").bind(userId)
-    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; allow_copy: number; gym_enc: string | null }>();
+  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, allow_copy, gym_enc, official FROM profiles WHERE user_id = ?").bind(userId)
+    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; allow_copy: number; gym_enc: string | null; official: number }>();
   if (!r) return null;
   return {
     username: r.username, displayName: r.display_name, public: r.public === 1,
     discoverable: r.discoverable === 1, onBoards: r.on_boards === 1, showProgram: r.show_program === 1, allowCopy: r.allow_copy === 1,
-    gym: await openGym(env, userId, r.gym_enc),
+    gym: await openGym(env, userId, r.gym_enc), official: r.official === 1,
   };
 }
 
@@ -56,10 +59,12 @@ export type ProfileResult =
 const bool = (v: unknown, fallback: boolean) => (typeof v === "boolean" ? v : fallback);
 
 export async function setProfile(env: Env, userId: string, body: Record<string, unknown>): Promise<ProfileResult> {
-  const username = typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
+  const official = !!(await env.DB.prepare("SELECT 1 AS x FROM profiles WHERE user_id = ? AND official = 1").bind(userId).first());
+  // The official account keeps its name; nobody else can take it (or any other reserved name).
+  const username = official ? OFFICIAL_USERNAME : typeof body.username === "string" ? body.username.trim().toLowerCase() : "";
   const displayName = cleanText(body.displayName, 40);
   const pub = body.public === true;
-  if (!USERNAME.test(username) || RESERVED.has(username)) return { ok: false, error: "bad_username" };
+  if (!USERNAME.test(username) || (!official && RESERVED.has(username))) return { ok: false, error: "bad_username" };
   if (!isClean(username) || !isClean(displayName)) return { ok: false, error: "not_allowed" };
   if (displayName.length < 1 || LINK.test(displayName)) return { ok: false, error: "bad_name" };
   // Gym: optional free text, sealed at rest; only a keyed hash is kept for matching.
@@ -96,7 +101,7 @@ export async function setProfile(env: Env, userId: string, body: Record<string, 
         "WHERE user_id = ?1",
     ).bind(userId, onBoards ? 1 : 0, discoverable ? 1 : 0),
   ]);
-  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, allowCopy, gym: gym || null } };
+  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, allowCopy, gym: gym || null, official } };
 }
 
 /** Turning the public profile off removes it, your posts, likes and follows. */
@@ -138,22 +143,29 @@ export async function deletePost(env: Env, userId: string, postId: string): Prom
   ]);
 }
 
-interface PostRow { id: string; user_id: string; username: string; display_name: string; data: string; caption: string; created_at: number; likes: number; liked: number; allow_copy: number }
+interface PostRow {
+  id: string; user_id: string; username: string; display_name: string; data: string; caption: string; created_at: number;
+  likes: number; liked: number; allow_copy: number; kind: string; official: number;
+}
 
-function shape(r: PostRow, me: string) {
+export function shape(r: PostRow, me: string) {
   const mine = r.user_id === me;
+  const base = {
+    id: r.id, username: r.username, displayName: r.display_name, mine, official: r.official === 1,
+    caption: r.caption, createdAt: r.created_at, likes: r.likes, liked: r.liked === 1,
+  };
+  // Official text announcements and weekly tips (tip = its number; the app shows it in the reader's language).
+  if (r.kind === "text") return { ...base, kind: "text", copyable: false, text: String((JSON.parse(r.data) as { text?: unknown }).text ?? "") };
+  if (r.kind === "tip") return { ...base, kind: "tip", copyable: false, tip: Number((JSON.parse(r.data) as { tip?: unknown }).tip) || 0 };
   const workout = JSON.parse(r.data) as { exercises?: Array<Record<string, unknown>> };
   // Copying off: others never receive the sets × reps a copy would need (enforced here, not just hidden in the app).
   const copyable = mine || r.allow_copy === 1;
   if (!copyable && Array.isArray(workout.exercises)) workout.exercises = workout.exercises.map(({ reps: _reps, ...e }) => e);
-  return {
-    id: r.id, username: r.username, displayName: r.display_name, mine, copyable: copyable && !mine,
-    caption: r.caption, createdAt: r.created_at, likes: r.likes, liked: r.liked === 1, workout,
-  };
+  return { ...base, kind: "workout", copyable: copyable && !mine, workout };
 }
 
 const POST_SELECT =
-  "SELECT p.id, p.user_id, pr.username, pr.display_name, pr.allow_copy, p.data, p.caption, p.created_at, " +
+  "SELECT p.id, p.user_id, pr.username, pr.display_name, pr.allow_copy, pr.official, p.kind, p.data, p.caption, p.created_at, " +
   "(SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) AS likes, " +
   "EXISTS(SELECT 1 FROM likes l WHERE l.post_id = p.id AND l.user_id = ?1) AS liked " +
   "FROM posts p JOIN profiles pr ON pr.user_id = p.user_id ";
@@ -161,21 +173,25 @@ const VISIBLE =
   "p.hidden = 0 AND pr.public = 1 AND pr.banned = 0 " +
   "AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id = ?1 AND b.blocked_id = p.user_id) OR (b.blocker_id = p.user_id AND b.blocked_id = ?1)) ";
 
-/** Following: posts from people you follow (and your own). Discover: recent public posts from everyone. */
-export async function feedPosts(env: Env, me: string, kind: "following" | "discover", before: number | null) {
+/**
+ * Following: posts from people you follow (and your own). Discover: recent public posts from everyone.
+ * [allKinds]: the app understands text and tip posts (older apps only get workouts).
+ */
+export async function feedPosts(env: Env, me: string, kind: "following" | "discover", before: number | null, allKinds = false) {
   const cut = before ?? Date.now() + 1;
+  const kinds = allKinds ? "" : "AND p.kind = 'workout' ";
   const who = kind === "following"
     ? "AND (p.user_id = ?1 OR p.user_id IN (SELECT followee_id FROM follows WHERE follower_id = ?1)) "
     // Discover is for finding people: only those who chose to be findable (and yourself).
     : "AND (p.user_id = ?1 OR pr.discoverable = 1) ";
-  const rows = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} ${who} AND p.created_at < ?2 ORDER BY p.created_at DESC LIMIT ${PAGE}`)
+  const rows = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} ${who} ${kinds} AND p.created_at < ?2 ORDER BY p.created_at DESC LIMIT ${PAGE}`)
     .bind(me, cut).all<PostRow>()).results;
   return rows.map((r) => shape(r, me));
 }
 
-export async function userPage(env: Env, me: string, username: string) {
-  const u = await env.DB.prepare("SELECT user_id, username, display_name, public, banned FROM profiles WHERE username = ?").bind(username.toLowerCase())
-    .first<{ user_id: string; username: string; display_name: string; public: number; banned: number }>();
+export async function userPage(env: Env, me: string, username: string, allKinds = false) {
+  const u = await env.DB.prepare("SELECT user_id, username, display_name, public, banned, official, pinned_post FROM profiles WHERE username = ?").bind(username.toLowerCase())
+    .first<{ user_id: string; username: string; display_name: string; public: number; banned: number; official: number; pinned_post: string | null }>();
   if (!u || u.public !== 1 || u.banned === 1) return null;
   const blocked = await env.DB.prepare("SELECT 1 AS x FROM blocks WHERE (blocker_id = ?1 AND blocked_id = ?2) OR (blocker_id = ?2 AND blocked_id = ?1)")
     .bind(me, u.user_id).first();
@@ -187,10 +203,15 @@ export async function userPage(env: Env, me: string, username: string) {
     "SELECT (SELECT COUNT(*) FROM follows WHERE followee_id = ?1) AS followers, (SELECT COUNT(*) FROM follows WHERE follower_id = ?1) AS following, " +
       "EXISTS(SELECT 1 FROM follows WHERE follower_id = ?2 AND followee_id = ?1) AS isFollowing",
   ).bind(u.user_id, me).first<{ followers: number; following: number; isFollowing: number }>();
-  const posts = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} AND p.user_id = ?2 ORDER BY p.created_at DESC LIMIT ${PAGE}`)
+  const kinds = allKinds ? "" : "AND p.kind = 'workout' ";
+  const posts = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} AND p.user_id = ?2 ${kinds} ORDER BY p.created_at DESC LIMIT ${PAGE}`)
     .bind(me, u.user_id).all<PostRow>()).results.map((r) => shape(r, me));
+  const pinnedRow = u.official === 1 && u.pinned_post && allKinds
+    ? await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} AND p.id = ?2`).bind(me, u.pinned_post).first<PostRow>()
+    : null;
   return {
-    username: u.username, displayName: u.display_name, mine: u.user_id === me,
+    username: u.username, displayName: u.display_name, mine: u.user_id === me, official: u.official === 1,
+    pinned: pinnedRow ? shape(pinnedRow, me) : null,
     followers: counts?.followers ?? 0, following: counts?.following ?? 0, isFollowing: counts?.isFollowing === 1, posts,
     level: extra?.level ?? null,
     programId: extra?.show_program === 1 ? extra.program_id : null,

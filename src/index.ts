@@ -1,4 +1,7 @@
 import { cleanup, handle, json, type Env } from "./router.ts";
+import { runTips } from "./official.ts";
+
+const NIGHTLY = "23 7 * * *";
 export { LiveSession } from "./live.ts";
 
 export default {
@@ -11,7 +14,9 @@ export default {
     }
   },
 
-  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(cleanup(env));
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    // Nightly clean-up; the hourly run posts the official account's weekly tip when its time comes.
+    if (event.cron === NIGHTLY) ctx.waitUntil(cleanup(env));
+    else ctx.waitUntil(runTips(env).then(() => undefined).catch((e) => console.error("tips", e instanceof Error ? e.message : String(e))));
   },
 } satisfies ExportedHandler<Env>;
