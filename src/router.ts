@@ -8,7 +8,7 @@ import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, pu
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage, type AdminExtra } from "./telemetry.ts";
 import { announce, makeOfficial, officialId, pin, removeOfficial, sequence, skipTip, tipsView, weekKey } from "./official.ts";
-import { addRewardCodes, claim, finishWorkout, inviteInfo, inviteStats, rewardCode, startWorkout } from "./invites.ts";
+import { addRewardCodes, claim, finishWorkout, founderSpots, inviteInfo, inviteStats, rewardCode, startWorkout } from "./invites.ts";
 import { TIPS_EN } from "./tips.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
 
@@ -583,7 +583,13 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       return body && (await pin(env, auth.user.id, body.postId ?? null)) ? json({ ok: true }) : err("not_found", 404);
     }
 
-    // ---- invite a friend (rewards: 2-week store codes)
+    // ---- founding members: how many of the 100 spots are left (public, cached briefly)
+    case "GET /v1/founders": {
+      if (!(await within(env.RL_SENSITIVE, `founders:${ip}`))) return tooMany();
+      return new Response(JSON.stringify(await founderSpots(env)), { status: 200, headers: { ...SECURITY_HEADERS, "cache-control": "public, max-age=60" } });
+    }
+
+    // ---- invite a friend (rewards: store codes)
     case "GET /v1/invite": {
       const auth = await authenticate(env, request);
       if (!auth) return err("unauthorized", 401);
@@ -595,7 +601,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!(await within(env.RL_SENSITIVE, `code:${auth.user.id}`))) return tooMany();
       const body = await readJson(request);
       const r = await claim(env, auth.user.id, auth.user.created_at, body?.code);
-      return r === "ok" ? json(await inviteInfo(env, auth.user.id)) : err(r, r === "invalid_code" ? 400 : 409);
+      return r === "ok" ? json(await inviteInfo(env, auth.user.id)) : err(r, r === "invalid_code" ? 400 : r === "limit_reached" ? 429 : 409);
     }
     case "POST /v1/invite/start": {
       const auth = await authenticate(env, request);
@@ -617,7 +623,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!auth) return err("unauthorized", 401);
       if (!(await within(env.RL_SENSITIVE, `reward:${auth.user.id}`))) return tooMany();
       const body = await readJson(request);
-      const r = await rewardCode(env, auth.user.id, body?.platform);
+      const r = await rewardCode(env, auth.user.id, body?.platform, body?.kind);
       return r.ok ? json(r) : err(r.error, r.error === "bad_request" ? 400 : r.error === "no_reward" ? 404 : 409);
     }
 
@@ -683,7 +689,7 @@ async function adminRoute(request: Request, env: Env, url: URL, base: string, su
         notice = (await removeOfficial(env)) ? "removed" : "failed";
       } else notice = "failed";
     } else {
-      const n = await addRewardCodes(env, String(form?.get("platform") ?? ""), String(form?.get("codes") ?? "").slice(0, 100_000));
+      const n = await addRewardCodes(env, String(form?.get("platform") ?? ""), String(form?.get("codes") ?? "").slice(0, 100_000), String(form?.get("kind") ?? "friend"));
       notice = `codes${n}`;
     }
     return new Response(null, { status: 303, headers: { ...ADMIN_HEADERS, location: `${base}?n=${encodeURIComponent(notice)}` } });
@@ -759,6 +765,25 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
     env.DB.prepare("DELETE FROM invite_workouts WHERE finished_at IS NULL AND started_at < ?").bind(now - 86_400_000),
   ]);
   await cleanupTelemetry(env);
+  await purgeInactive(env, now);
+}
+
+export const INACTIVE_DAYS = 730;
+
+/**
+ * Deletes accounts not used for 2 years (as the privacy policy says), a few each night. Never an account with a
+ * store subscription that is still active, nor the official account.
+ */
+export async function purgeInactive(env: Env, now = Date.now()): Promise<number> {
+  const old = (await env.DB.prepare(
+    `SELECT u.id FROM users u
+      WHERE COALESCE(u.last_seen_at, u.created_at) < ?1
+        AND NOT EXISTS (SELECT 1 FROM entitlements e WHERE e.user_id = u.id AND e.expires_at > ?2)
+        AND NOT EXISTS (SELECT 1 FROM profiles p WHERE p.user_id = u.id AND p.official = 1)
+      LIMIT 50`,
+  ).bind(now - INACTIVE_DAYS * 86_400_000, now).all<{ id: string }>()).results;
+  for (const u of old) await deleteAccount(env, u.id);
+  return old.length;
 }
 
 /** Compares secrets without leaking how much matched (both hashed first, so lengths don't matter). */

@@ -7,7 +7,8 @@ import { adminToken, cleanup, handle, type Env } from "../src/router.ts";
 import type { Jwk } from "../src/google.ts";
 import { nyToUtc, pickSlot, runTips, sequence, weekKey } from "../src/official.ts";
 import { TIP_COUNT } from "../src/tips.ts";
-import { claim, finishWorkout, startWorkout } from "../src/invites.ts";
+import { claim, finishWorkout, rewardCode, startWorkout } from "../src/invites.ts";
+import { purgeInactive } from "../src/router.ts";
 
 let proxy: Awaited<ReturnType<typeof getPlatformProxy<Env>>>;
 let env: Env;
@@ -204,6 +205,8 @@ test("official account: admin only, reserved name, tips once a week, skips, text
 
 test("invite a friend: new accounts only, server-timed workouts on 2 days, one reward each, store codes", async () => {
   const inviter = await signIn("inv-a"), friend = await signIn("inv-b"), friend2 = await signIn("inv-c"), old = await signIn("inv-old");
+  // Founding-member spots are all taken here, so only the invite counts (founders are tested on their own).
+  await fillFounders(100);
   const info = (await (await call("GET", "/v1/invite", { token: inviter.token })).json()) as { code: string; url: string; joined: null; reward: null };
   assert.match(info.code, /^[A-Z2-9]{8}$/);
   assert.ok(info.url.endsWith(info.code));
@@ -232,7 +235,7 @@ test("invite a friend: new accounts only, server-timed workouts on 2 days, one r
   // Too short (server time), too few sets: not counted.
   let tok = (await startWorkout(env, friend.id, t0))!;
   let f = await finishWorkout(env, friend.id, tok, 12, t0 + 10 * 60_000);
-  assert.deepEqual(f, { ok: true, counted: false, progress: 0, qualified: false });
+  assert.deepEqual(f, { ok: true, counted: false, progress: 0, qualified: false, founder: null });
   tok = (await startWorkout(env, friend.id, t0 + 3_600_000))!;
   f = await finishWorkout(env, friend.id, tok, 4, t0 + 3_600_000 + 30 * 60_000);
   assert.equal(f.ok && f.counted, false);
@@ -243,7 +246,7 @@ test("invite a friend: new accounts only, server-timed workouts on 2 days, one r
   // Counted: 25 minutes, 8 sets.
   tok = (await startWorkout(env, friend.id, t0 + 4 * 3_600_000))!;
   f = await finishWorkout(env, friend.id, tok, 8, t0 + 4 * 3_600_000 + 25 * 60_000);
-  assert.deepEqual(f, { ok: true, counted: true, progress: 1, qualified: false });
+  assert.deepEqual(f, { ok: true, counted: true, progress: 1, qualified: false, founder: null });
   // A second one the same day doesn't qualify.
   tok = (await startWorkout(env, friend.id, t0 + 5 * 3_600_000))!;
   f = await finishWorkout(env, friend.id, tok, 8, t0 + 5 * 3_600_000 + 25 * 60_000);
@@ -252,7 +255,7 @@ test("invite a friend: new accounts only, server-timed workouts on 2 days, one r
   const day2 = t0 + 30 * 3_600_000;
   tok = (await startWorkout(env, friend.id, day2))!;
   f = await finishWorkout(env, friend.id, tok, 7, day2 + 21 * 60_000);
-  assert.deepEqual(f, { ok: true, counted: true, progress: 2, qualified: true });
+  assert.deepEqual(f, { ok: true, counted: true, progress: 2, qualified: true, founder: null });
   assert.equal(await startWorkout(env, friend.id, day2 + 3_600_000), null, "no more timing needed");
 
   // Codes: none uploaded yet.
@@ -262,32 +265,36 @@ test("invite a friend: new accounts only, server-timed workouts on 2 days, one r
   const added = await admin("/codes", { platform: "ios", codes: "IOSCODE0001\nIOSCODE0002\nIOSCODE0001\nbad code!" });
   assert.ok(added.headers.get("location")!.endsWith("?n=codes2"));
   await admin("/codes", { platform: "android", codes: "ANDROIDCODE1, ANDROIDCODE2" });
-  const fr = (await (await call("POST", "/v1/invite/reward", { token: friend.token, body: { platform: "ios" } })).json()) as { code: string; platform: string };
+  const fr = (await (await call("POST", "/v1/invite/reward", { token: friend.token, body: { platform: "ios" } })).json()) as { code: string; platform: string; kind: string; days: number };
+  assert.equal(fr.kind, "friend");
+  assert.equal(fr.days, 14);
   assert.equal(fr.platform, "ios");
   // Same code again, even if asked from another platform later.
   const again = (await (await call("POST", "/v1/invite/reward", { token: friend.token, body: { platform: "android" } })).json()) as { code: string; platform: string };
   assert.deepEqual(again, fr);
-  const ir = (await (await call("POST", "/v1/invite/reward", { token: inviter.token, body: { platform: "android" } })).json()) as { code: string; platform: string };
+  const ir = (await (await call("POST", "/v1/invite/reward", { token: inviter.token, body: { platform: "android" } })).json()) as { code: string; platform: string; kind: string };
   assert.equal(ir.platform, "android");
+  assert.equal(ir.kind, "inviter1", "the first inviter reward can use the older 2-week codes");
   assert.notEqual(ir.code, fr.code);
 
-  // One reward per inviter: a second friend qualifying gets theirs, the inviter gets nothing new.
+  // The second friend gets theirs; the inviter's next milestone is the 3rd friend.
   assert.equal((await call("POST", "/v1/invite/claim", { token: friend2.token, body: { code: info.code } })).status, 200);
   const t1 = Date.now() + 1000;
   for (const [s, e] of [[t1, t1 + 30 * 60_000], [t1 + 30 * 3_600_000, t1 + 30 * 3_600_000 + 30 * 60_000]]) {
     const k = (await startWorkout(env, friend2.id, s))!;
     await finishWorkout(env, friend2.id, k, 10, e);
   }
-  const inv = (await (await call("GET", "/v1/invite", { token: inviter.token })).json()) as { friendsJoined: number; friendsQualified: number; inviterRewarded: boolean; reward: { reason: string; code: string } };
+  const inv = (await (await call("GET", "/v1/invite", { token: inviter.token })).json()) as { friendsJoined: number; friendsQualified: number; inviterRewarded: boolean; reward: { kind: string; code: string }; nextMilestone: { friends: number; days: number } };
   assert.equal(inv.friendsJoined, 2);
   assert.equal(inv.friendsQualified, 2);
   assert.equal(inv.inviterRewarded, true);
   assert.equal(inv.reward.code, ir.code);
+  assert.deepEqual(inv.nextMilestone, { friends: 3, days: 30 });
   assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM rewards").first<{ n: number }>())!.n, 3);
 
   // Admin page shows the counts.
   const html = await (await handle(new Request(`https://api.ironcue.app/a/${(await adminToken(env.STATS_KEY))!}?n=codes2`), env, deps())).text();
-  assert.ok(html.includes("iPhone codes left") && html.includes("Added 2 new codes."));
+  assert.ok(html.includes("Founding member: 3 months") && html.includes("Added 2 new codes."));
 
   // Unfinished starts are cleaned up; deleting an account removes its invite data.
   await startWorkout(env, friend2.id, Date.now() - 2 * 86_400_000);
@@ -297,4 +304,129 @@ test("invite a friend: new accounts only, server-timed workouts on 2 days, one r
   assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM invite_claims WHERE friend_id = ?").bind(friend.id).first<{ n: number }>())!.n, 0);
   assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM rewards WHERE user_id = ?").bind(friend.id).first<{ n: number }>())!.n, 0);
   assert.equal(await claim(env, friend2.id, Date.now(), info.code), "already_joined");
+  await env.DB.prepare("DELETE FROM founders").run();
+});
+
+/** Fills founder spots with made-up accounts (founders aren't linked to users). */
+async function fillFounders(n: number) {
+  const have = (await env.DB.prepare("SELECT COUNT(*) AS n FROM founders").first<{ n: number }>())!.n;
+  for (let i = have; i < n; i++) await env.DB.prepare("INSERT INTO founders (user_id, number, qualified_at) VALUES (?, ?, 1)").bind(`fake-${i}`, i + 1).run();
+}
+
+/** Two counted workouts on two days, timed by the server. */
+async function qualify(id: string, from = Date.now()) {
+  let last;
+  for (const s of [from, from + 30 * 3_600_000]) {
+    const k = await startWorkout(env, id, s);
+    assert.ok(k, "a workout token");
+    last = await finishWorkout(env, id, k, 10, s + 30 * 60_000);
+  }
+  return last!;
+}
+
+test("founding members: first 100 with 2 workouts on 2 days, 3-month code, badge, counter", async () => {
+  await env.DB.prepare("DELETE FROM founders").run();
+  await fillFounders(98);
+  const a = await signIn("fd-a"), b = await signIn("fd-b"), c = await signIn("fd-c");
+  const spots = (await (await call("GET", "/v1/founders")).json()) as { total: number; taken: number; left: number };
+  assert.deepEqual(spots, { total: 100, taken: 98, left: 2 });
+  let info = (await (await call("GET", "/v1/invite", { token: a.token })).json()) as { timeWorkouts: boolean; founder: { number: number | null; left: number; progress: number } };
+  assert.equal(info.timeWorkouts, true, "no invite needed: workouts are timed for a founder spot");
+  assert.deepEqual([info.founder.number, info.founder.left, info.founder.progress], [null, 2, 0]);
+
+  const fa = await qualify(a.id);
+  assert.ok(fa.ok && fa.founder === 99);
+  const fb = await qualify(b.id);
+  assert.ok(fb.ok && fb.founder === 100);
+  // Full: no more timing, no spot.
+  assert.equal(await startWorkout(env, c.id), null);
+  info = (await (await call("GET", "/v1/invite", { token: c.token })).json()) as typeof info;
+  assert.equal(info.timeWorkouts, false);
+  assert.equal(info.founder.left, 0);
+  info = (await (await call("GET", "/v1/invite", { token: a.token })).json()) as typeof info;
+  assert.equal(info.founder.number, 99);
+  assert.equal(info.timeWorkouts, false);
+
+  // The 3-month code comes from the founder pool only.
+  await admin("/codes", { platform: "ios", kind: "friend", codes: "FRIENDONLY01" });
+  assert.equal((await call("POST", "/v1/invite/reward", { token: a.token, body: { platform: "ios", kind: "founder" } })).status, 409);
+  assert.equal((await call("POST", "/v1/invite/reward", { token: a.token, body: { platform: "ios", kind: "inviter6" } })).status, 404, "not earned");
+  assert.equal((await call("POST", "/v1/invite/reward", { token: a.token, body: { platform: "ios", kind: "bogus" } })).status, 400);
+  assert.ok((await admin("/codes", { platform: "ios", kind: "nope", codes: "XXXXXXXXXX" })).headers.get("location")!.endsWith("?n=codes0"));
+  await admin("/codes", { platform: "ios", kind: "founder", codes: "FOUNDER0001" });
+  const code = (await (await call("POST", "/v1/invite/reward", { token: a.token, body: { platform: "ios", kind: "founder" } })).json()) as { code: string; days: number };
+  assert.deepEqual([code.code, code.days], ["FOUNDER0001", 90]);
+
+  // Badge on the profile, own and public.
+  assert.equal((await profile(a.token, "founder_a")).status, 200);
+  const own = (await (await call("GET", "/v1/social/profile", { token: a.token })).json()) as { profile: { founder: number | null } };
+  assert.equal(own.profile.founder, 99);
+  const pub = (await (await call("GET", "/v1/social/users/founder_a", { token: c.token })).json()) as { founder: number | null };
+  assert.equal(pub.founder, 99);
+
+  // Deleting a founder's account doesn't free the spot.
+  assert.equal((await call("DELETE", "/v1/account", { token: b.token })).status, 200);
+  assert.equal(((await (await call("GET", "/v1/founders")).json()) as { left: number }).left, 0);
+  await env.DB.prepare("DELETE FROM founders").run();
+});
+
+test("invite milestones: 2 weeks, 1 month, 3 months at 1, 3 and 6 friends; a few new friends per day", async () => {
+  await fillFounders(100);
+  const inviter = await signIn("ms-inviter");
+  const { code } = (await (await call("GET", "/v1/invite", { token: inviter.token })).json()) as { code: string };
+  const friends = [];
+  for (let i = 0; i < 7; i++) friends.push(await signIn(`ms-f${i}`));
+  // At most 5 new friends per code per day.
+  for (const f of friends.slice(0, 5)) assert.equal((await call("POST", "/v1/invite/claim", { token: f.token, body: { code } })).status, 200);
+  const limited = await call("POST", "/v1/invite/claim", { token: friends[5].token, body: { code } });
+  assert.equal(limited.status, 429);
+  assert.equal(((await limited.json()) as { error: string }).error, "limit_reached");
+  await env.DB.prepare("UPDATE invite_claims SET created_at = created_at - 86400000 WHERE inviter_id = ?").bind(inviter.id).run();
+  for (const f of friends.slice(5)) assert.equal((await call("POST", "/v1/invite/claim", { token: f.token, body: { code } })).status, 200);
+
+  const kinds = async () => (await env.DB.prepare("SELECT kind FROM rewards WHERE user_id = ? ORDER BY kind").bind(inviter.id).all<{ kind: string }>()).results.map((r) => r.kind);
+  const t = Date.now() - 86_400_000; // claims were moved a day back, so workouts may start then
+  for (let i = 0; i < 7; i++) {
+    await qualify(friends[i].id, t + i * 1000 + (i >= 5 ? 86_400_000 : 0));
+    if (i === 0) assert.deepEqual(await kinds(), ["inviter1"]);
+    if (i === 1) assert.deepEqual(await kinds(), ["inviter1"]);
+    if (i === 2) assert.deepEqual(await kinds(), ["inviter1", "inviter3"]);
+    if (i === 5) assert.deepEqual(await kinds(), ["inviter1", "inviter3", "inviter6"]);
+  }
+  assert.deepEqual(await kinds(), ["inviter1", "inviter3", "inviter6"], "nothing more after the 6th friend");
+  const info = (await (await call("GET", "/v1/invite", { token: inviter.token })).json()) as { friendsQualified: number; nextMilestone: unknown; rewards: { kind: string; days: number }[] };
+  assert.equal(info.friendsQualified, 7);
+  assert.equal(info.nextMilestone, null);
+  assert.deepEqual(info.rewards.map((r) => r.days).sort((x, y) => x - y), [14, 30, 90]);
+  // With no kind named, the first reward without a code is handed out; each from its own pool.
+  await admin("/codes", { platform: "android", kind: "inviter3", codes: "MONTHCODE01" });
+  await admin("/codes", { platform: "android", kind: "inviter1", codes: "TWOWEEK0001" });
+  const r1 = await rewardCode(env, inviter.id, "android");
+  assert.ok(r1.ok && r1.kind === "inviter1" && r1.code === "TWOWEEK0001");
+  const r3 = await rewardCode(env, inviter.id, "android");
+  assert.ok(r3.ok && r3.kind === "inviter3" && r3.code === "MONTHCODE01");
+  const r6 = await rewardCode(env, inviter.id, "android", "inviter6");
+  assert.deepEqual(r6, { ok: false, error: "no_codes" });
+  await env.DB.prepare("DELETE FROM founders").run();
+});
+
+test("accounts unused for 2 years are deleted at night, unless subscribed", async () => {
+  const idle = await signIn("idle-1"), paying = await signIn("idle-2"), active = await signIn("idle-3");
+  const old = Date.now() - 800 * 86_400_000;
+  await env.DB.prepare("UPDATE users SET last_seen_at = ? WHERE id IN (?, ?)").bind(old, idle.id, paying.id).run();
+  await env.DB.prepare(
+    `INSERT INTO entitlements (store, token_hash, token, user_id, product_id, state, expires_at, auto_renew, test, checked_at, created_at)
+     VALUES ('google', 'h-idle', 't-idle', ?1, 'ironcue_pro', 'SUBSCRIPTION_STATE_ACTIVE', ?2, 1, 1, ?3, ?3)`,
+  ).bind(paying.id, Date.now() + 86_400_000, Date.now()).run();
+  await cleanup(env);
+  const alive = async (id: string) => !!(await env.DB.prepare("SELECT 1 AS x FROM users WHERE id = ?").bind(id).first());
+  assert.equal(await alive(idle.id), false);
+  assert.equal(await alive(paying.id), true);
+  assert.equal(await alive(active.id), true);
+  assert.equal(await purgeInactive(env), 0);
+  // Using the app moves the date: a sign-in made long ago, then used today.
+  await env.DB.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").bind(old, active.id).run();
+  assert.equal((await call("GET", "/v1/me", { token: active.token })).status, 200);
+  const seen = await env.DB.prepare("SELECT last_seen_at FROM users WHERE id = ?").bind(active.id).first<{ last_seen_at: number }>();
+  assert.ok(seen!.last_seen_at > Date.now() - 60_000);
 });

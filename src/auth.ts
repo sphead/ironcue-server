@@ -22,7 +22,10 @@ export interface User {
   created_at: number;
   terms_version: string | null;
   terms_accepted_at: number | null;
+  last_seen_at?: number | null;
 }
+
+const DAY = 86_400_000;
 
 /** Finds the account linked to this provider identity, or creates one. */
 export async function upsertUser(
@@ -40,15 +43,13 @@ export async function upsertUser(
     .first<User>();
   if (existing) {
     // Keep the email current (people change it on Google); keep a name the user may have set.
-    if (email && email !== existing.email) {
-      await env.DB.prepare("UPDATE users SET email = ? WHERE id = ?").bind(email, existing.id).run();
-      existing.email = email;
-    }
+    if (email && email !== existing.email) existing.email = email;
+    await env.DB.prepare("UPDATE users SET email = ?, last_seen_at = ? WHERE id = ?").bind(existing.email, now, existing.id).run();
     return { user: existing, created: false };
   }
   const id = crypto.randomUUID();
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO users (id, display_name, email, created_at) VALUES (?, ?, ?, ?)").bind(id, name, email, now),
+    env.DB.prepare("INSERT INTO users (id, display_name, email, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)").bind(id, name, email, now, now),
     env.DB.prepare("INSERT INTO identities (provider, subject, user_id, created_at) VALUES (?, ?, ?, ?)").bind(provider, subject, id, now),
   ]);
   return { user: { id, display_name: name, email, created_at: now, terms_version: null, terms_accepted_at: null }, created: true };
@@ -76,11 +77,18 @@ export async function authenticate(env: Env, request: Request): Promise<{ user: 
   if (!m) return null;
   const tokenHash = await sha256Hex(m[1]);
   const user = await env.DB.prepare(
-    "SELECT u.id, u.display_name, u.email, u.created_at, u.terms_version, u.terms_accepted_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL",
+    "SELECT u.id, u.display_name, u.email, u.created_at, u.terms_version, u.terms_accepted_at, u.last_seen_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.deleted_at IS NULL",
   )
     .bind(tokenHash, Date.now())
     .first<User>();
-  return user ? { user, tokenHash } : null;
+  if (!user) return null;
+  // Last use, at most one write a day (long-inactive accounts are deleted after 2 years).
+  const now = Date.now();
+  if (!user.last_seen_at || user.last_seen_at < now - DAY) {
+    await env.DB.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").bind(now, user.id).run();
+    user.last_seen_at = now;
+  }
+  return { user, tokenHash };
 }
 
 export async function deleteSession(env: Env, tokenHash: string): Promise<void> {

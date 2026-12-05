@@ -39,16 +39,18 @@ export interface Profile {
   discoverable: boolean; onBoards: boolean; showProgram: boolean; allowCopy: boolean; gym: string | null;
   /** The official Ironcue account (set only from the admin page). */
   official: boolean;
+  /** Founding member number (1-100), or null. */
+  founder: number | null;
 }
 
 export async function getProfile(env: Env, userId: string): Promise<Profile | null> {
-  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, allow_copy, gym_enc, official FROM profiles WHERE user_id = ?").bind(userId)
-    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; allow_copy: number; gym_enc: string | null; official: number }>();
+  const r = await env.DB.prepare("SELECT username, display_name, public, discoverable, on_boards, show_program, allow_copy, gym_enc, official, (SELECT number FROM founders f WHERE f.user_id = profiles.user_id) AS founder FROM profiles WHERE user_id = ?").bind(userId)
+    .first<{ username: string; display_name: string; public: number; discoverable: number; on_boards: number; show_program: number; allow_copy: number; gym_enc: string | null; official: number; founder: number | null }>();
   if (!r) return null;
   return {
     username: r.username, displayName: r.display_name, public: r.public === 1,
     discoverable: r.discoverable === 1, onBoards: r.on_boards === 1, showProgram: r.show_program === 1, allowCopy: r.allow_copy === 1,
-    gym: await openGym(env, userId, r.gym_enc), official: r.official === 1,
+    gym: await openGym(env, userId, r.gym_enc), official: r.official === 1, founder: r.founder ?? null,
   };
 }
 
@@ -101,7 +103,8 @@ export async function setProfile(env: Env, userId: string, body: Record<string, 
         "WHERE user_id = ?1",
     ).bind(userId, onBoards ? 1 : 0, discoverable ? 1 : 0),
   ]);
-  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, allowCopy, gym: gym || null, official } };
+  return { ok: true, profile: { username, displayName, public: isPublic, discoverable, onBoards, showProgram, allowCopy, gym: gym || null, official,
+    founder: (await env.DB.prepare("SELECT number FROM founders WHERE user_id = ?").bind(userId).first<{ number: number }>())?.number ?? null } };
 }
 
 /** Turning the public profile off removes it, your posts, likes and follows. */
@@ -190,8 +193,8 @@ export async function feedPosts(env: Env, me: string, kind: "following" | "disco
 }
 
 export async function userPage(env: Env, me: string, username: string, allKinds = false) {
-  const u = await env.DB.prepare("SELECT user_id, username, display_name, public, banned, official, pinned_post FROM profiles WHERE username = ?").bind(username.toLowerCase())
-    .first<{ user_id: string; username: string; display_name: string; public: number; banned: number; official: number; pinned_post: string | null }>();
+  const u = await env.DB.prepare("SELECT user_id, username, display_name, public, banned, official, pinned_post, (SELECT number FROM founders f WHERE f.user_id = profiles.user_id) AS founder FROM profiles WHERE username = ?").bind(username.toLowerCase())
+    .first<{ user_id: string; username: string; display_name: string; public: number; banned: number; official: number; pinned_post: string | null; founder: number | null }>();
   if (!u || u.public !== 1 || u.banned === 1) return null;
   const blocked = await env.DB.prepare("SELECT 1 AS x FROM blocks WHERE (blocker_id = ?1 AND blocked_id = ?2) OR (blocker_id = ?2 AND blocked_id = ?1)")
     .bind(me, u.user_id).first();
@@ -210,7 +213,7 @@ export async function userPage(env: Env, me: string, username: string, allKinds 
     ? await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} AND p.id = ?2`).bind(me, u.pinned_post).first<PostRow>()
     : null;
   return {
-    username: u.username, displayName: u.display_name, mine: u.user_id === me, official: u.official === 1,
+    username: u.username, displayName: u.display_name, mine: u.user_id === me, official: u.official === 1, founder: u.founder ?? null,
     pinned: pinnedRow ? shape(pinnedRow, me) : null,
     followers: counts?.followers ?? 0, following: counts?.following ?? 0, isFollowing: counts?.isFollowing === 1, posts,
     level: extra?.level ?? null,

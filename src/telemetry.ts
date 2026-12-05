@@ -137,7 +137,7 @@ export interface OpenReport { id: number; reason: string; at: number; postId: st
 export interface AdminExtra {
   official: { username: string; previous: string | null } | null;
   tips: { nextTip: number | null; nextText: string | null; nextAt: number | null; lastPosted: number | null };
-  invites: { codes: Record<string, { free: number; total: number }>; joined: number; qualified: number; rewardsWaiting: number };
+  invites: { codes: Record<string, { free: number; total: number }>; waitingByKind: Record<string, number>; founders: number; joined: number; qualified: number; rewardsWaiting: number };
   notice?: string;
 }
 
@@ -156,15 +156,26 @@ function extraHtml(x: AdminExtra, base: string): string {
     : `<p>Next tip: <b>#${t.nextTip ?? "–"}</b> ${t.nextText ? `"${esc(t.nextText)}"` : ""}<br>` +
       `${t.nextAt ? `Goes out ${esc(ny(t.nextAt))} (New York time).` : "Planned at the start of next week (random day, 9:00–19:00 New York time)."} ` +
       `${t.lastPosted ? `Last posted: #${t.lastPosted}.` : "None posted yet."}</p><p class="n">The official account can skip upcoming tips in the app.</p>`;
-  const c = (p: string) => x.invites.codes[p] ?? { free: 0, total: 0 };
+  const c = (key: string) => x.invites.codes[key] ?? { free: 0, total: 0 };
+  // One pool per reward kind and store: each kind is its own offer (Apple: one code per person per offer).
+  const pools: [string, string][] = [
+    ["friend", "Friend: 2 weeks"], ["inviter1", "Inviter, 1st friend: 2 weeks"], ["inviter3", "Inviter, 3rd friend: 1 month"],
+    ["inviter6", "Inviter, 6th friend: 3 months"], ["founder", "Founding member: 3 months"],
+  ];
+  const rows = pools.map(([kind, label]) => {
+    const box = (platform: string, ph: string) => form("/codes",
+      `<input type="hidden" name="platform" value="${platform}"><input type="hidden" name="kind" value="${kind}">` +
+      `<textarea name="codes" rows="2" style="width:100%" placeholder="${esc(ph)}"></textarea><button class="b" type="submit">Add</button>`);
+    return `<tr><td><b>${esc(label)}</b><br><span class="s">${x.invites.waitingByKind[kind] ?? 0} waiting</span></td>` +
+      `<td>${c(`ios:${kind}`).free} of ${c(`ios:${kind}`).total} left${box("ios", "Apple offer codes")}</td>` +
+      `<td>${c(`android:${kind}`).free} of ${c(`android:${kind}`).total} left${box("android", "Google Play promo codes")}</td></tr>`;
+  }).join("");
   const inv = `<div class="g">` +
-    `<div class="c"><div class="l">iPhone codes left</div><div class="v">${c("ios").free}</div><div class="s">of ${c("ios").total} uploaded</div></div>` +
-    `<div class="c"><div class="l">Android codes left</div><div class="v">${c("android").free}</div><div class="s">of ${c("android").total} uploaded</div></div>` +
+    `<div class="c"><div class="l">Founding members</div><div class="v">${x.invites.founders}</div><div class="s">of 100</div></div>` +
     `<div class="c"><div class="l">Friends joined</div><div class="v">${x.invites.joined}</div><div class="s">${x.invites.qualified} qualified</div></div>` +
     `<div class="c"><div class="l">Waiting for a code</div><div class="v">${x.invites.rewardsWaiting}</div><div class="s">they get one as soon as codes are added</div></div></div>` +
-    `<p class="n">Add 2-week codes, one per line: Apple offer codes (App Store Connect) and Google Play promo codes.</p>` +
-    form("/codes", `<input type="hidden" name="platform" value="ios"><textarea name="codes" rows="3" style="width:100%" placeholder="iPhone offer codes"></textarea><button class="b" type="submit">Add iPhone codes</button>`) +
-    form("/codes", `<input type="hidden" name="platform" value="android"><textarea name="codes" rows="3" style="width:100%" placeholder="Google Play promo codes"></textarea><button class="b" type="submit">Add Android codes</button>`);
+    `<p class="n">Codes, one per line, for the matching offer: Apple offer codes (App Store Connect) and Google Play promo codes.</p>` +
+    `<table><tr><th>Reward</th><th>iPhone</th><th>Android</th></tr>${rows}</table>`;
   return `${x.notice ? `<p class="c">${esc(x.notice)}</p>` : ""}<h2>Official account</h2>${off}<h2>Weekly tips</h2>${tips}<h2>Invites and reward codes</h2>${inv}`;
 }
 

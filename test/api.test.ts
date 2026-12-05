@@ -208,6 +208,7 @@ test("crew: invite link, join, feed, goal, live, leave", async () => {
   const a = await signInAs("pa", "Seemant");
   const b = await signInAs("pb", "Priya");
   const c = await signInAs("pc", "Third");
+  const d = await signInAs("pd", "Fourth");
 
   // Activity isn't stored without a crew.
   const summary = { startedAt: 1_790_000_000_000, finishedAt: 1_790_003_600_000, title: "Push", sets: 12, volumeKg: 4200, minutes: 55,
@@ -218,7 +219,7 @@ test("crew: invite link, join, feed, goal, live, leave", async () => {
   const inv = (await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string; url: string; maxMembers: number };
   assert.match(inv.code, /^[A-HJ-NP-Z2-9]{8}$/);
   assert.equal(inv.url, `https://ironcue.app/join/?c=${inv.code}`);
-  assert.equal(inv.maxMembers, 2);
+  assert.equal(inv.maxMembers, 3);
   assert.equal(((await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string }).code, inv.code, "same code reused");
   assert.equal(await crewOf(a.token), null, "a crew of one isn't shown yet");
   assert.equal((await call("POST", "/v1/crew/join", { token: a.token, body: { code: inv.code } })).status, 400, "own code");
@@ -226,8 +227,10 @@ test("crew: invite link, join, feed, goal, live, leave", async () => {
   r = await call("POST", "/v1/crew/join", { token: b.token, body: { code: inv.code.toLowerCase().slice(0, 4) + "-" + inv.code.slice(4).toLowerCase() } });
   assert.equal(r.status, 200);
   assert.deepEqual(((await r.json()) as { crew: CrewJson }).crew.members.map((m) => m.name), ["Seemant", "Priya"]);
-  assert.equal((await call("POST", "/v1/crew/join", { token: c.token, body: { code: inv.code } })).status, 409, "free crew is full at 2");
+  assert.equal((await call("POST", "/v1/crew/join", { token: d.token, body: { code: inv.code } })).status, 200);
+  assert.equal((await call("POST", "/v1/crew/join", { token: c.token, body: { code: inv.code } })).status, 409, "free crew is full at 3");
   assert.equal((await call("POST", "/v1/crew/invite", { token: b.token })).status, 409, "no room to invite");
+  assert.equal((await call("POST", "/v1/crew/leave", { token: d.token })).status, 200);
 
   // A third person with their own code can't pull someone out of their crew.
   const invC = (await (await call("POST", "/v1/crew/invite", { token: c.token })).json()) as { code: string };
@@ -299,7 +302,7 @@ test("crew: a Pro owner can have up to 6; members join free; owner can remove; o
   const c = (await crewOf(rest[1].token))!;
   assert.equal(c.ownerId, rest[0].user.id);
   assert.equal(c.members.length, 4);
-  assert.equal(c.maxMembers, 2, "the new owner isn't Pro: no new places, nobody removed");
+  assert.equal(c.maxMembers, 3, "the new owner isn't Pro: no new places, nobody removed");
   assert.equal((await call("POST", "/v1/crew/invite", { token: rest[1].token })).status, 409);
 
   // Deleting an account leaves the crew cleanly.
@@ -310,9 +313,11 @@ test("crew: a Pro owner can have up to 6; members join free; owner can remove; o
 test("crew: someone with only a code (crew of one) can join another crew", async () => {
   const a = await signInAs("solo-a", "A");
   const b = await signInAs("solo-b", "B");
+  const c = await signInAs("solo-c", "C");
   const ia = (await (await call("POST", "/v1/crew/invite", { token: a.token })).json()) as { code: string };
   await call("POST", "/v1/crew/invite", { token: b.token });
   assert.equal((await call("POST", "/v1/crew/join", { token: b.token, body: { code: ia.code } })).status, 200);
+  assert.equal((await call("POST", "/v1/crew/join", { token: c.token, body: { code: ia.code } })).status, 200);
   const fresh = (await (await call("POST", "/v1/crew/invite", { token: a.token, body: { fresh: true } })).json()) as { code?: string; error?: string };
   assert.equal(fresh.error, "crew_full");
 });

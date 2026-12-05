@@ -5,7 +5,7 @@ const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
 const INVITE_DAYS = 7;
 const FEED_DAYS = 120;
 /** Crew size: free crews are a pair; an owner with Pro can have up to 6. */
-export const FREE_CREW = 2;
+export const FREE_CREW = 3;
 export const PRO_CREW = 6;
 
 export interface CrewSync {
