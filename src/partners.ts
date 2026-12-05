@@ -34,6 +34,8 @@ export interface Crew {
   /** Everyone, you included, oldest member first. */
   members: Member[];
   maxMembers: number;
+  /** The owner has Pro (bigger crew; members can follow Pro programs together). */
+  ownerPro: boolean;
 }
 
 export interface CrewProgram {
@@ -106,7 +108,7 @@ export async function crewOf(env: Env, userId: string, isPro: ProCheck): Promise
         ? { id: c.program_id, daysPerWeek: c.program_days, startedAt: c.program_started_at, by: c.program_by }
         : null,
     members: members.results.map((m) => ({ id: m.id, name: m.name || "Member", since: m.since })),
-    maxMembers: (await isPro(c.owner_id)) ? PRO_CREW : FREE_CREW,
+    ...(await isPro(c.owner_id) ? { maxMembers: PRO_CREW, ownerPro: true } : { maxMembers: FREE_CREW, ownerPro: false }),
   };
 }
 
