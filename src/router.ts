@@ -140,7 +140,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     }
     if (action === "answer") {
       const body = await readJson(request);
-      const ok = await answer(env, auth.user.id, auth.user.display_name, id, body?.userId, body?.accept, push);
+      const ok = await answer(env, auth.user.id, auth.user.display_name, id, body?.userId, body?.accept, push, Date.now(), body?.undo);
       return ok ? json((await sessionFor(env, auth.user.id, id)) ?? { ok: true }) : err("not_found", 404);
     }
     if (action === "end") {

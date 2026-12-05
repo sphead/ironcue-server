@@ -135,6 +135,24 @@ test("friends live: off by default, mutual follows only, close friends, request 
   assert.equal(dj.status, 200);
   await call("POST", `/v1/friends/live/${s.id}/answer`, { token: a.token, body: { userId: d.id, accept: false } });
   assert.equal((await call("POST", `/v1/friends/live/${s.id}/join`, { token: d.token })).status, 409);
+  // Undo a no: back to waiting, and a second undo does nothing. Then no again, and "Let in" after the no.
+  const ans = (body: Record<string, unknown>) => call("POST", `/v1/friends/live/${s.id}/answer`, { token: a.token, body: { userId: d.id, ...body } });
+  assert.equal((await ans({ undo: true })).status, 200);
+  assert.equal((await ans({ undo: true })).status, 404, "nothing to undo");
+  const reqs = (await (await call("GET", `/v1/friends/live/${s.id}`, { token: a.token })).json()) as { requests: { userId: string; status: string; at: number }[] };
+  const dq = reqs.requests.find((q) => q.userId === d.id)!;
+  assert.equal(dq.status, "pending");
+  assert.equal(typeof dq.at, "number");
+  assert.equal((await ans({ accept: false })).status, 200);
+  assert.equal((await ans({ accept: false })).status, 404, "can't say no twice");
+  await call("POST", "/v1/push/token", { token: d.token, body: { token: "dphone-token-1234567890ab", platform: "ios", tz: "UTC" } });
+  sent = [];
+  assert.equal((await ans({ accept: true })).status, 200, "let in after a no");
+  assert.deepEqual(sent.map((x) => x.kind), ["join_accepted"]);
+  assert.equal((await ans({ accept: true })).status, 404, "already in");
+  assert.equal((await ans({ undo: true })).status, 404, "can't undo someone who's in");
+  assert.equal((await call("POST", `/v1/friends/live/${s.id}/answer`, { token: a.token, body: { userId: a.id, accept: true } })).status, 404, "not yourself");
+  assert.equal((await call("POST", `/v1/friends/live/${s.id}/answer`, { token: a.token, body: { userId: d.id, accept: "yes" } })).status, 404);
 
   // Ending deletes the session: no history kept.
   assert.equal((await call("POST", `/v1/friends/live/${s.id}/end`, { token: b.token })).status, 200, "guest leaves");
@@ -187,4 +205,28 @@ test("crew goals count runs and rides", async () => {
   assert.deepEqual([run?.kind, run?.title, run?.distanceKm, run?.minutes], ["cardio", "Run", 5.2, 32]);
   assert.equal(cleanSummary({ kind: "cardio", sport: "swim", startedAt: at, minutes: 30 }), null);
   assert.equal(cleanSummary({ kind: "cardio", sport: "ride", startedAt: at, minutes: 5 }), null, "too short");
+});
+
+test("let in after a no only while there's room", async () => {
+  const host = await person("ro_host");
+  const guests = [];
+  for (let i = 0; i < 6; i++) {
+    const g = await person(`ro_g${i}`);
+    await follow(host.token, `ro_g${i}`);
+    await follow(g.token, "ro_host");
+    guests.push(g);
+  }
+  await call("PUT", "/v1/friends/settings", { token: host.token, body: { visibility: "all" } });
+  const s = ((await (await call("POST", "/v1/friends/live", { token: host.token, body: { title: "Full" } })).json()) as { session: { id: string } }).session;
+  const ans = (id: string, body: Record<string, unknown>) => call("POST", `/v1/friends/live/${s.id}/answer`, { token: host.token, body: { userId: id, ...body } });
+  // The last one asks first and is told no; then five get in.
+  assert.equal((await call("POST", `/v1/friends/live/${s.id}/join`, { token: guests[5].token })).status, 200);
+  assert.equal((await ans(guests[5].id, { accept: false })).status, 200);
+  for (const g of guests.slice(0, 5)) {
+    assert.equal((await call("POST", `/v1/friends/live/${s.id}/join`, { token: g.token })).status, 200);
+    assert.equal((await ans(g.id, { accept: true })).status, 200);
+  }
+  assert.equal((await ans(guests[5].id, { accept: true })).status, 404, "full");
+  assert.equal((await call("POST", `/v1/friends/live/${s.id}/end`, { token: guests[0].token })).status, 200, "one leaves");
+  assert.equal((await ans(guests[5].id, { accept: true })).status, 200, "room again");
 });

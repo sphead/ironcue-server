@@ -134,8 +134,8 @@ export async function friendsPage(env: Env, me: string, now = Date.now()) {
 
 async function requestsOf(env: Env, sessionId: string) {
   return (await env.DB.prepare(
-    "SELECT m.user_id AS userId, u.display_name AS name, m.status FROM friend_live_members m JOIN users u ON u.id = m.user_id WHERE m.session_id = ? ORDER BY m.created_at",
-  ).bind(sessionId).all<{ userId: string; name: string; status: string }>()).results;
+    "SELECT m.user_id AS userId, u.display_name AS name, m.status, m.created_at AS at FROM friend_live_members m JOIN users u ON u.id = m.user_id WHERE m.session_id = ? ORDER BY m.created_at",
+  ).bind(sessionId).all<{ userId: string; name: string; status: string; at: number }>()).results;
 }
 
 export function cleanPlan(raw: unknown): { exercise: string; sets: number }[] {
@@ -202,20 +202,38 @@ export async function askToJoin(env: Env, me: string, myName: string, id: string
   return { ok: true, status: "pending" };
 }
 
-/** The host accepts or declines someone. */
+/**
+ * The host answers someone: accept (also someone they said no to earlier in this workout: "Let in"), decline (only
+ * while they're waiting), or undo a no (back to waiting). Someone blocked since asking can't be let in, and a session
+ * never gets more than MAX_GUESTS guests.
+ */
 export async function answer(
   env: Env, me: string, myName: string, id: string, rawUser: unknown, rawAccept: unknown, sender: PushSender | null, now = Date.now(),
+  rawUndo: unknown = false,
 ): Promise<boolean> {
-  if (typeof rawUser !== "string" || !ID.test(rawUser) || typeof rawAccept !== "boolean") return false;
+  if (typeof rawUser !== "string" || !ID.test(rawUser) || rawUser === me) return false;
+  const undo = rawUndo === true;
+  if (!undo && typeof rawAccept !== "boolean") return false;
   const r = await sessionRow(env, id, now);
   if (!r || r.host_id !== me) return false;
-  // Someone blocked since asking can't be let in.
-  if (rawAccept && !(await isFriend(env, me, rawUser))) return false;
-  const u = await env.DB.prepare("UPDATE friend_live_members SET status = ? WHERE session_id = ? AND user_id = ? AND status = 'pending'")
-    .bind(rawAccept ? "accepted" : "declined", id, rawUser).run();
-  if ((u.meta.changes ?? 0) !== 1) return false;
-  if (rawAccept) await sendToUsers(env, sender, [rawUser], { kind: "join_accepted", name: myName, data: { session: id, tag: `req-${id}` } });
-  return true;
+  if (undo) {
+    const u = await env.DB.prepare("UPDATE friend_live_members SET status = 'pending' WHERE session_id = ? AND user_id = ? AND status = 'declined'").bind(id, rawUser).run();
+    return (u.meta.changes ?? 0) === 1;
+  }
+  if (rawAccept) {
+    if (!(await isFriend(env, me, rawUser))) return false;
+    // One statement: let in only while there's room (counting everyone else who isn't declined).
+    const u = await env.DB.prepare(
+      `UPDATE friend_live_members SET status = 'accepted'
+        WHERE session_id = ?1 AND user_id = ?2 AND status IN ('pending', 'declined')
+          AND (status = 'pending' OR (SELECT COUNT(*) FROM friend_live_members WHERE session_id = ?1 AND user_id <> ?2 AND status <> 'declined') < ?3)`,
+    ).bind(id, rawUser, MAX_GUESTS).run();
+    if ((u.meta.changes ?? 0) !== 1) return false;
+    await sendToUsers(env, sender, [rawUser], { kind: "join_accepted", name: myName, data: { session: id, tag: `req-${id}` } });
+    return true;
+  }
+  const u = await env.DB.prepare("UPDATE friend_live_members SET status = 'declined' WHERE session_id = ? AND user_id = ? AND status = 'pending'").bind(id, rawUser).run();
+  return (u.meta.changes ?? 0) === 1;
 }
 
 /** One session as you may see it: the host gets the requests, a guest their own status. */
