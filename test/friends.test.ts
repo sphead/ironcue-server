@@ -89,7 +89,7 @@ test("friends live: off by default, mutual follows only, close friends, request 
     assert.equal((await follow(x.token, y)).status, 200);
   }
   let p = await page(a.token);
-  assert.deepEqual(p.settings, { visibility: "nobody", notify: false });
+  assert.deepEqual(p.settings, { visibility: "nobody", notify: false, closeAuto: false });
   assert.deepEqual(p.friends.map((f) => f.username).sort(), ["fl_close", "fl_friend"]);
 
   // Hidden by default: starting makes nothing.
@@ -229,4 +229,23 @@ test("let in after a no only while there's room", async () => {
   assert.equal((await ans(guests[5].id, { accept: true })).status, 404, "full");
   assert.equal((await call("POST", `/v1/friends/live/${s.id}/end`, { token: guests[0].token })).status, 200, "one leaves");
   assert.equal((await ans(guests[5].id, { accept: true })).status, 200, "room again");
+});
+
+test("close friends join without asking, when the host turns it on", async () => {
+  const host = await person("ca_host"), close = await person("ca_close"), other = await person("ca_other");
+  for (const [x, y] of [[host, "ca_close"], [close, "ca_host"], [host, "ca_other"], [other, "ca_host"]] as const) await follow(x.token, y);
+  await call("PUT", "/v1/friends/settings", { token: host.token, body: { visibility: "all" } });
+  await call("PUT", "/v1/friends/close", { token: host.token, body: { userId: close.id, close: true } });
+  assert.equal((await call("PUT", "/v1/friends/settings", { token: host.token, body: { closeAuto: "yes" } })).status, 400);
+  let s = ((await (await call("POST", "/v1/friends/live", { token: host.token, body: { title: "A" } })).json()) as { session: { id: string } }).session;
+  assert.deepEqual(await (await call("POST", `/v1/friends/live/${s.id}/join`, { token: close.token })).json(), { status: "pending" }, "off by default");
+  assert.equal((await call("PUT", "/v1/friends/settings", { token: host.token, body: { closeAuto: true } })).status, 200);
+  const page = (await (await call("GET", "/v1/friends", { token: host.token })).json()) as { settings: { closeAuto: boolean; visibility: string } };
+  assert.deepEqual(page.settings, { visibility: "all", notify: false, closeAuto: true });
+  s = ((await (await call("POST", "/v1/friends/live", { token: host.token, body: { title: "B" } })).json()) as { session: { id: string } }).session;
+  await call("POST", "/v1/push/token", { token: host.token, body: { token: "cahost-token-1234567890ab", platform: "android", tz: "UTC" } });
+  sent = [];
+  assert.deepEqual(await (await call("POST", `/v1/friends/live/${s.id}/join`, { token: close.token })).json(), { status: "accepted" });
+  assert.deepEqual(sent.map((x) => x.kind), ["friend_joined"]);
+  assert.deepEqual(await (await call("POST", `/v1/friends/live/${s.id}/join`, { token: other.token })).json(), { status: "pending" }, "not close: asks");
 });

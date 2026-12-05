@@ -52,21 +52,25 @@ export async function isFriend(env: Env, a: string, b: string): Promise<boolean>
   return (await friendsOf(env, a)).some((f) => f.id === b);
 }
 
-export async function settingsOf(env: Env, me: string): Promise<{ visibility: Visibility; notify: boolean }> {
-  const r = await env.DB.prepare("SELECT visibility, notify FROM friend_settings WHERE user_id = ?").bind(me).first<{ visibility: Visibility; notify: number }>();
-  return { visibility: r?.visibility ?? "nobody", notify: r?.notify === 1 };
+export interface FriendSettings { visibility: Visibility; notify: boolean; closeAuto: boolean }
+
+export async function settingsOf(env: Env, me: string): Promise<FriendSettings> {
+  const r = await env.DB.prepare("SELECT visibility, notify, close_auto FROM friend_settings WHERE user_id = ?").bind(me)
+    .first<{ visibility: Visibility; notify: number; close_auto: number }>();
+  return { visibility: r?.visibility ?? "nobody", notify: r?.notify === 1, closeAuto: r?.close_auto === 1 };
 }
 
 export async function setSettings(env: Env, me: string, raw: Record<string, unknown>): Promise<boolean> {
   const cur = await settingsOf(env, me);
   const visibility = raw.visibility === undefined ? cur.visibility : raw.visibility;
   const notify = raw.notify === undefined ? cur.notify : raw.notify;
+  const closeAuto = raw.closeAuto === undefined ? cur.closeAuto : raw.closeAuto;
   if (visibility !== "nobody" && visibility !== "close" && visibility !== "all") return false;
-  if (typeof notify !== "boolean") return false;
+  if (typeof notify !== "boolean" || typeof closeAuto !== "boolean") return false;
   const stmts = [env.DB.prepare(
-    `INSERT INTO friend_settings (user_id, visibility, notify, updated_at) VALUES (?1, ?2, ?3, ?4)
-     ON CONFLICT(user_id) DO UPDATE SET visibility = ?2, notify = ?3, updated_at = ?4`,
-  ).bind(me, visibility, notify ? 1 : 0, Date.now())];
+    `INSERT INTO friend_settings (user_id, visibility, notify, close_auto, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(user_id) DO UPDATE SET visibility = ?2, notify = ?3, close_auto = ?4, updated_at = ?5`,
+  ).bind(me, visibility, notify ? 1 : 0, closeAuto ? 1 : 0, Date.now())];
   // Hiding while training ends your session right away.
   if (visibility === "nobody") stmts.push(env.DB.prepare("DELETE FROM friend_live WHERE host_id = ?").bind(me));
   await env.DB.batch(stmts);
@@ -197,9 +201,17 @@ export async function askToJoin(env: Env, me: string, myName: string, id: string
   if (cur) return { ok: true, status: cur.status as "pending" | "accepted" };
   const n = (await env.DB.prepare("SELECT COUNT(*) AS n FROM friend_live_members WHERE session_id = ? AND status <> 'declined'").bind(id).first<{ n: number }>())?.n ?? 0;
   if (n >= MAX_GUESTS) return { ok: false, error: "full" };
-  await env.DB.prepare("INSERT OR IGNORE INTO friend_live_members (session_id, user_id, status, created_at) VALUES (?, ?, 'pending', ?)").bind(id, me, now).run();
-  await sendToUsers(env, sender, [r.host_id], { kind: "join_request", name: myName, data: { session: id, tag: `req-${id}` } });
-  return { ok: true, status: "pending" };
+  // A close friend of a host who lets close friends in without asking: accepted right away (the host is told).
+  const host = await settingsOf(env, r.host_id);
+  const auto = host.closeAuto && !!(await env.DB.prepare("SELECT 1 AS x FROM close_friends WHERE user_id = ? AND friend_id = ?").bind(r.host_id, me).first());
+  const status = auto ? "accepted" : "pending";
+  const ins = await env.DB.prepare("INSERT OR IGNORE INTO friend_live_members (session_id, user_id, status, created_at) VALUES (?, ?, ?, ?)").bind(id, me, status, now).run();
+  if ((ins.meta.changes ?? 0) !== 1) {
+    const again = await env.DB.prepare("SELECT status FROM friend_live_members WHERE session_id = ? AND user_id = ?").bind(id, me).first<{ status: string }>();
+    return again?.status === "declined" || !again ? { ok: false, error: "declined" } : { ok: true, status: again.status as "pending" | "accepted" };
+  }
+  await sendToUsers(env, sender, [r.host_id], { kind: auto ? "friend_joined" : "join_request", name: myName, data: { session: id, tag: `req-${id}` } });
+  return { ok: true, status };
 }
 
 /**

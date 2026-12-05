@@ -5,7 +5,7 @@
 import type { Env } from "./router.ts";
 
 /** What happened. The phone shows it in its own language (Android builds the notification; iPhone uses loc keys). */
-export type PushKind = "friend_live" | "join_request" | "join_accepted";
+export type PushKind = "friend_live" | "join_request" | "join_accepted" | "friend_joined";
 
 export interface PushMessage {
   kind: PushKind;
@@ -21,6 +21,7 @@ export function englishText(m: PushMessage): { title: string; body: string } {
     case "friend_live": return { title: `${m.name} is training now`, body: "Tap to ask to join them." };
     case "join_request": return { title: `${m.name} wants to train with you`, body: "Open Ironcue to accept or decline." };
     case "join_accepted": return { title: `${m.name} said yes`, body: "Tap to start training together." };
+    case "friend_joined": return { title: `${m.name} joined your workout`, body: "You're training together now." };
   }
 }
 
@@ -28,6 +29,7 @@ const LOC_KEYS: Record<PushKind, [string, string]> = {
   friend_live: ["PUSH_FRIEND_LIVE_TITLE", "PUSH_FRIEND_LIVE_BODY"],
   join_request: ["PUSH_JOIN_REQUEST_TITLE", "PUSH_JOIN_REQUEST_BODY"],
   join_accepted: ["PUSH_JOIN_ACCEPTED_TITLE", "PUSH_JOIN_ACCEPTED_BODY"],
+  friend_joined: ["PUSH_FRIEND_JOINED_TITLE", "PUSH_FRIEND_JOINED_BODY"],
 };
 
 export interface PushTarget { token: string; platform: "android" | "ios" }
