@@ -5,9 +5,9 @@ const NIGHTLY = "23 7 * * *";
 export { LiveSession } from "./live.ts";
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
-      return await handle(request, env);
+      return await handle(request, env, { waitUntil: (p) => ctx.waitUntil(p) });
     } catch (e) {
       console.error("unhandled", e instanceof Error ? e.message : String(e));
       return json({ error: "server_error" }, 500);

@@ -97,6 +97,27 @@ jobs:
             echo "::notice::DATA_KEY not set (32+ random characters): gym names stay off."
           fi
 
+      - name: Push notification keys (Firebase for Android, APNs for iPhone)
+        if: github.event_name != 'pull_request'
+        env:
+          FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
+          APNS_KEY_P8: ${{ secrets.APNS_KEY_P8 }}
+          APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+        run: |
+          if [ -n "$FCM_SERVICE_ACCOUNT_JSON" ]; then
+            printf '%s' "$FCM_SERVICE_ACCOUNT_JSON" | npx wrangler secret put FCM_SERVICE_ACCOUNT
+          else
+            echo "::notice::FCM_SERVICE_ACCOUNT_JSON not set: no push notifications on Android."
+          fi
+          if [ -n "$APNS_KEY_P8" ] && [ -n "$APNS_KEY_ID" ] && [ -n "$APNS_TEAM_ID" ]; then
+            printf '%s' "$APNS_KEY_P8" | npx wrangler secret put APNS_KEY
+            printf '%s' "$APNS_KEY_ID" | npx wrangler secret put APNS_KEY_ID
+            printf '%s' "$APNS_TEAM_ID" | npx wrangler secret put APNS_TEAM_ID
+          else
+            echo "::notice::APNS_KEY_P8 / APNS_KEY_ID / APNS_TEAM_ID not set: no push notifications on iPhone."
+          fi
+
       - name: Smoke test
         if: github.event_name != 'pull_request'
         run: |

@@ -234,6 +234,20 @@ export function cleanSummary(raw: Record<string, unknown>): Record<string, unkno
   if (typeof startedAt !== "number" || !Number.isInteger(startedAt) || startedAt < 1.5e12 || startedAt > Date.now() + 86_400_000) return null;
   const exercises = Array.isArray(raw.exercises) ? raw.exercises.slice(0, 20) : [];
   const records = Array.isArray(raw.records) ? raw.records.slice(0, 10) : [];
+  // A run or ride from Apple Health / Health Connect: counts toward the crew goal like a workout.
+  if (raw.kind === "cardio") {
+    if (raw.sport !== "run" && raw.sport !== "ride") return null;
+    const minutes = Math.round(num(raw.minutes, 0, 1440));
+    if (minutes < 10) return null;
+    return {
+      kind: "cardio", sport: raw.sport, startedAt,
+      finishedAt: num(raw.finishedAt, 0, 9e15) || startedAt,
+      title: raw.sport === "run" ? "Run" : "Ride",
+      minutes, sets: 0, volumeKg: 0,
+      distanceKm: Math.round(num(raw.distanceKm, 0, 1000) * 10) / 10,
+      exercises: [], records: [], muscles: [],
+    };
+  }
   return {
     startedAt,
     finishedAt: num(raw.finishedAt, 0, 9e15) || startedAt,

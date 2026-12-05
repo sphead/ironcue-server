@@ -6,7 +6,10 @@ export type LiveEvent =
   | { type: "unset"; exercise: string; set: number }
   | { type: "rest"; seconds: number }
   | { type: "finish"; sets: number; volumeKg: number }
-  | { type: "cheer"; emoji: string; to?: string; exercise?: string; set?: number };
+  | { type: "cheer"; emoji: string; to?: string; exercise?: string; set?: number }
+  // Where someone is in their workout: moved on to an exercise, or skipped one (friends doing their workout follow).
+  | { type: "exercise"; exercise: string; index: number }
+  | { type: "skip"; exercise: string };
 
 const s = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
 const n = (v: unknown, min: number, max: number) => (typeof v === "number" && Number.isFinite(v) && v >= min && v <= max ? v : null);
@@ -32,6 +35,14 @@ export function cleanEvent(raw: unknown): LiveEvent | null {
     case "finish": {
       const sets = n(o.sets, 0, 500), volumeKg = n(o.volumeKg, 0, 1e6);
       return sets !== null && volumeKg !== null ? { type: "finish", sets: Math.round(sets), volumeKg: Math.round(volumeKg) } : null;
+    }
+    case "exercise": {
+      const exercise = s(o.exercise, 60), index = n(o.index, 0, 50);
+      return exercise && index !== null ? { type: "exercise", exercise, index: Math.round(index) } : null;
+    }
+    case "skip": {
+      const exercise = s(o.exercise, 60);
+      return exercise ? { type: "skip", exercise } : null;
     }
     case "cheer": {
       // Optionally a reaction to someone's set: who it's for, and which exercise and set.

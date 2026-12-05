@@ -8,6 +8,8 @@ import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, pu
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage, type AdminExtra } from "./telemetry.ts";
 import { announce, makeOfficial, officialId, pin, removeOfficial, sequence, skipTip, tipsView, weekKey } from "./official.ts";
+import { pushSender, savePushToken, deletePushToken, type PushSender } from "./push.ts";
+import { answer, askToJoin, cleanupFriends, endOrLeave, friendsPage, mayConnect, notifyStart, sessionFor, setClose, setSettings, startLive } from "./friends.ts";
 import { addRewardCodes, claim, finishWorkout, founderSpots, inviteInfo, inviteStats, rewardCode, startWorkout } from "./invites.ts";
 import { TIPS_EN } from "./tips.ts";
 import { appleKeys, googleKeys, TokenError, verifyAppleIdToken, verifyGoogleIdToken, type KeySource } from "./google.ts";
@@ -32,6 +34,13 @@ export interface Env {
   DATA_KEY?: string;
   /** Key for the private numbers page (Worker secret). The page is off until it's set. */
   STATS_KEY?: string;
+  /** Push notifications (Worker secrets; push is off until set): Firebase service-account JSON for Android, */
+  FCM_SERVICE_ACCOUNT?: string;
+  /** and an Apple .p8 key (PEM text), its key id and the team id for iPhone. APNS_HOST = "sandbox" for development builds. */
+  APNS_KEY?: string;
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
+  APNS_HOST?: string;
 }
 
 export interface Deps {
@@ -39,6 +48,10 @@ export interface Deps {
   appleKeys: KeySource;
   /** undefined = build from env; null = not configured. */
   play?: PlayApi | null;
+  /** undefined = build from env; null = push off. */
+  push?: PushSender | null;
+  /** Runs work after the response (notifications). Without it, the work is awaited. */
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
 const VERSION = "0.8.0";
@@ -93,6 +106,56 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
 
   const live = /^\/v1\/live\/([0-9a-f-]{36})\/(ws|end)$/.exec(url.pathname);
   if (live) return liveRoute(request, env, live[1], live[2] as "ws" | "end");
+
+  // ---- training now with friends: a session you may ask to join (paths with ids)
+  const realPush = deps.push !== undefined ? deps.push : pushSender(env);
+  const later = (p: Promise<unknown>) => {
+    const safe = p.catch((e) => console.error("push", e instanceof Error ? e.message : String(e)));
+    if (deps.waitUntil) deps.waitUntil(safe);
+    return safe;
+  };
+  // Notifications go out after the response.
+  const push: PushSender | null = realPush && deps.waitUntil
+    ? (t, m) => {
+      later(realPush(t, m).then(async (r) => {
+        if (r === "gone") await env.DB.prepare("DELETE FROM push_tokens WHERE token = ?").bind(t.token).run();
+      }));
+      return Promise.resolve("ok");
+    }
+    : realPush;
+  const friendLive = /^\/v1\/friends\/live\/([0-9a-f-]{36})(?:\/(join|answer|end))?$/.exec(url.pathname);
+  if (friendLive) {
+    const auth = await authenticate(env, request);
+    if (!auth) return err("unauthorized", 401);
+    const [, id, action] = friendLive;
+    if (!action && request.method === "GET") {
+      const v = await sessionFor(env, auth.user.id, id);
+      return v ? json(v) : err("not_found", 404);
+    }
+    if (request.method !== "POST") return err("not_found", 404);
+    if (!(await within(env.RL_SENSITIVE, `fl:${auth.user.id}`))) return tooMany();
+    if (action === "join") {
+      const r = await askToJoin(env, auth.user.id, auth.user.display_name, id, push);
+      return r.ok ? json({ status: r.status }) : err(r.error, r.error === "not_found" ? 404 : 409);
+    }
+    if (action === "answer") {
+      const body = await readJson(request);
+      const ok = await answer(env, auth.user.id, auth.user.display_name, id, body?.userId, body?.accept, push);
+      return ok ? json((await sessionFor(env, auth.user.id, id)) ?? { ok: true }) : err("not_found", 404);
+    }
+    if (action === "end") {
+      const r = await endOrLeave(env, auth.user.id, id);
+      if (r === "ended") {
+        try {
+          await env.LIVE.get(env.LIVE.idFromName(id)).fetch(new Request(`https://live/${id}/end`, { method: "POST" }));
+        } catch {
+          /* closes on its own timer anyway */
+        }
+      }
+      return r === "not_found" ? err("not_found", 404) : json({ ok: true, ended: r === "ended" });
+    }
+    return err("not_found", 404);
+  }
   const isPro: ProCheck = async (userId) => (await proStatus(env, play, userId)).pro;
   const kickPath = /^\/v1\/crew\/members\/([0-9a-f-]{36})$/.exec(url.pathname);
   if (kickPath && request.method === "DELETE") {
@@ -583,6 +646,54 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       return body && (await pin(env, auth.user.id, body.postId ?? null)) ? json({ ok: true }) : err("not_found", 404);
     }
 
+    // ---- training now with friends
+    case "GET /v1/friends": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SEARCH, `friends:${auth.user.id}`))) return tooMany();
+      return json(await friendsPage(env, auth.user.id));
+    }
+    case "PUT /v1/friends/settings": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      return body && (await setSettings(env, auth.user.id, body)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+    case "PUT /v1/friends/close": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      return body && (await setClose(env, auth.user.id, body.userId, body.close)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+    // A workout started: friends who may see you can ask to join (nothing is made when you're hidden).
+    case "POST /v1/friends/live": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `fls:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      const session = await startLive(env, auth.user.id, auth.user.display_name, body, null);
+      if (session) {
+        const p = later(notifyStart(env, auth.user.id, auth.user.display_name, session.id, realPush, Date.now()));
+        if (!deps.waitUntil) await p;
+      }
+      return json({ session });
+    }
+    // This phone's push token (and time zone, for quiet hours).
+    case "POST /v1/push/token": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `pt:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      return body && (await savePushToken(env, auth.user.id, body.token, body.platform, body.tz)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+    case "POST /v1/push/token/delete": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      await deletePushToken(env, auth.user.id, body?.token);
+      return json({ ok: true });
+    }
+
     // ---- founding members: how many of the 100 spots are left (public, cached briefly)
     case "GET /v1/founders": {
       if (!(await within(env.RL_SENSITIVE, `founders:${ip}`))) return tooMany();
@@ -763,6 +874,7 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
     env.DB.prepare("DELETE FROM crew_live WHERE created_at < ?").bind(now - 2 * 86_400_000),
     // Invite workouts that were started but never finished.
     env.DB.prepare("DELETE FROM invite_workouts WHERE finished_at IS NULL AND started_at < ?").bind(now - 86_400_000),
+    ...cleanupFriends(env, now),
   ]);
   await cleanupTelemetry(env);
   await purgeInactive(env, now);
@@ -808,12 +920,16 @@ async function inCrew(env: Env, userId: string): Promise<boolean> {
 async function liveRoute(request: Request, env: Env, id: string, action: "ws" | "end"): Promise<Response> {
   const auth = await authenticate(env, request);
   if (!auth) return err("unauthorized", 401);
-  const row = await env.DB.prepare(
+  let row = await env.DB.prepare(
     "SELECT l.ended_at, l.created_at FROM crew_live l JOIN crew_members m ON m.crew_id = l.crew_id AND m.user_id = ? WHERE l.id = ?",
   )
     .bind(auth.user.id, id)
     .first<{ ended_at: number | null; created_at: number }>();
-  if (!row) return err("not_found", 404);
+  if (!row) {
+    // A friend session: its host and accepted guests may connect; ending goes through /v1/friends/live/{id}/end.
+    if (action !== "ws" || !(await mayConnect(env, auth.user.id, id))) return err("not_found", 404);
+    row = { ended_at: null, created_at: Date.now() };
+  }
   if (action === "end") {
     if (request.method !== "POST") return err("not_found", 404);
     await env.DB.prepare("UPDATE crew_live SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(Date.now(), id).run();
