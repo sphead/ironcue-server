@@ -205,10 +205,17 @@ export async function board(env: Env, me: string, kind: BoardKind, scope: Scope)
     entries.push({ rank, username: r.username, displayName: r.display_name, value: Math.round(r.v * 10) / 10, goal: r.goal, mine: r.user_id === me });
   });
   const mine = await env.DB.prepare(`SELECT ${value} AS v ${base} AND pr.user_id = ?1`).bind(me, since).first<{ v: number }>();
-  let you: { rank: number; value: number } | null = null;
+  let you: { rank: number; value: number; next: { rank: number; value: number } | null } | null = null;
   if (mine) {
     const ahead = await env.DB.prepare(`SELECT COUNT(*) AS n ${base} AND ${value} > ?3`).bind(me, since, mine.v).first<{ n: number }>();
-    you = { rank: (ahead?.n ?? 0) + 1, value: Math.round(mine.v * 10) / 10 };
+    // The closest score above yours and its rank, for "1 more week to pass #13" (no names: just a number).
+    const next = await env.DB.prepare(`SELECT MIN(${value}) AS v ${base} AND ${value} > ?3`).bind(me, since, mine.v).first<{ v: number | null }>();
+    let nextOut: { rank: number; value: number } | null = null;
+    if (next?.v != null) {
+      const above = await env.DB.prepare(`SELECT COUNT(*) AS n ${base} AND ${value} > ?3`).bind(me, since, next.v).first<{ n: number }>();
+      nextOut = { rank: (above?.n ?? 0) + 1, value: Math.round(next.v * 10) / 10 };
+    }
+    you = { rank: (ahead?.n ?? 0) + 1, value: Math.round(mine.v * 10) / 10, next: nextOut };
   }
   const onBoards = await env.DB.prepare("SELECT on_boards FROM profiles WHERE user_id = ?").bind(me).first<{ on_boards: number }>();
   return { kind, scope, entries, you, onBoards: onBoards?.on_boards === 1 };

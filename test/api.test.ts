@@ -807,6 +807,18 @@ test("community: search, suggestions, boards, challenges, privacy and validation
   const bi = (await (await call("GET", "/v1/social/boards?kind=improvers&scope=gym", { token: a })).json()) as Board;
   assert.deepEqual(bi.entries.map((e) => e.username), ["maya_r"], "95% in a month is not believable");
   assert.equal(bi.you?.rank, 1);
+  // "Next to pass": the closest score above yours (a number and a rank, never a name).
+  type You = { you: { rank: number; value: number; next: { rank: number; value: number } | null } | null };
+  const ba = (await (await call("GET", "/v1/social/boards?kind=consistent", { token: a })).json()) as You;
+  const bb = (await (await call("GET", "/v1/social/boards?kind=consistent", { token: b })).json()) as You;
+  assert.equal(bb.you?.rank, 1);
+  assert.equal(bb.you?.next, null, "nobody ahead of first place");
+  // New accounts are capped at the same streak here, so they tie: a tie is not "ahead".
+  assert.deepEqual(ba.you?.next, bb.you!.value > ba.you!.value ? { rank: 1, value: bb.you!.value } : null);
+  await env.DB.prepare("UPDATE social_stats SET streak = 5 WHERE user_id = (SELECT user_id FROM profiles WHERE username = 'dev_k')").run();
+  const ba2 = (await (await call("GET", "/v1/social/boards?kind=consistent", { token: a })).json()) as You;
+  assert.deepEqual(ba2.you?.next, { rank: 1, value: 5 });
+  assert.equal(ba2.you?.rank, 2);
 
   // Suggestions come with a reason and never repeat people you follow.
   type Sug = { people: Array<{ username: string; reason: string }> };
