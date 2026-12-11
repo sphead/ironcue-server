@@ -264,7 +264,13 @@ export function cleanSummary(raw: Record<string, unknown>): Record<string, unkno
     records: records.filter((r): r is string => typeof r === "string").map((r) => cleanText(r, 100)),
     // For the post's story line: change vs the last similar workout, and the main muscles (fixed keys only).
     ...(typeof raw.changePct === "number" && Number.isInteger(raw.changePct) && Math.abs(raw.changePct) <= 500 ? { changePct: raw.changePct } : {}),
-    muscles: (Array.isArray(raw.muscles) ? raw.muscles.slice(0, 4) : [])
+    // Badges earned in this workout (keys from the app's own list; at most 5) and how it was logged.
+    badges: (Array.isArray(raw.badges) ? raw.badges.slice(0, 5) : [])
+      .filter((b): b is Record<string, unknown> => !!b && typeof b === "object" && typeof b.key === "string" && /^[a-z0-9_]{2,40}$/.test(b.key))
+      .map((b) => ({ key: b.key as string, ...(typeof b.tier === "number" && Number.isInteger(b.tier) && b.tier >= 0 && b.tier <= 5 ? { tier: b.tier } : {}) })),
+    ...(raw.live === false ? { live: false } : {}),
+    ...(raw.watch === true ? { watch: true } : {}),
+    muscles: (Array.isArray(raw.muscles) ? raw.muscles.slice(0, 6) : [])
       .filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && typeof m.key === "string" && /^[a-z_]{2,20}$/.test(m.key))
       .map((m) => ({ key: m.key as string, sets: Math.round(num(m.sets, 0, 100)) }))
       .filter((m) => m.sets > 0),

@@ -111,6 +111,9 @@ export async function setProfile(env: Env, userId: string, body: Record<string, 
 export async function deleteProfile(env: Env, userId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM likes WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
+    env.DB.prepare("DELETE FROM reactions WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
+    env.DB.prepare("DELETE FROM comments WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
+    env.DB.prepare("DELETE FROM mutes WHERE muter_id = ? OR muted_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM posts WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM follows WHERE follower_id = ? OR followee_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM social_stats WHERE user_id = ?").bind(userId),
@@ -121,6 +124,9 @@ export async function deleteProfile(env: Env, userId: string): Promise<void> {
 
 export type PostResult = { ok: true; id: string } | { ok: false; error: "no_profile" | "bad_request" | "not_allowed" | "no_links" };
 
+export const AUDIENCES = new Set(["everyone", "followers", "close"]);
+export const COMMENT_MODES = new Set(["everyone", "followers", "close", "off"]);
+
 export async function createPost(env: Env, userId: string, body: Record<string, unknown>): Promise<PostResult> {
   const p = await env.DB.prepare("SELECT public, banned FROM profiles WHERE user_id = ?").bind(userId).first<{ public: number; banned: number }>();
   if (!p || p.public !== 1 || p.banned === 1) return { ok: false, error: "no_profile" };
@@ -128,13 +134,15 @@ export async function createPost(env: Env, userId: string, body: Record<string, 
   if (!summary) return { ok: false, error: "bad_request" };
   const caption = cleanText(body.caption, 140);
   const title = String(summary.title ?? "");
+  const audience = AUDIENCES.has(body.audience as string) ? (body.audience as string) : "everyone";
+  const commentsMode = COMMENT_MODES.has(body.comments as string) ? (body.comments as string) : "followers";
   if (!isClean(caption) || !isClean(title)) return { ok: false, error: "not_allowed" };
   if (LINK.test(caption) || LINK.test(title)) return { ok: false, error: "no_links" };
   const id = crypto.randomUUID();
   await env.DB.prepare(
-    "INSERT INTO posts (id, user_id, started_at, data, caption, created_at) VALUES (?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(user_id, started_at) DO UPDATE SET data = excluded.data, caption = excluded.caption",
-  ).bind(id, userId, summary.startedAt as number, JSON.stringify(summary), caption, Date.now()).run();
+    "INSERT INTO posts (id, user_id, started_at, data, caption, created_at, audience, comments_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(user_id, started_at) DO UPDATE SET data = excluded.data, caption = excluded.caption, audience = excluded.audience, comments_mode = excluded.comments_mode",
+  ).bind(id, userId, summary.startedAt as number, JSON.stringify(summary), caption, Date.now(), audience, commentsMode).run();
   const row = await env.DB.prepare("SELECT id FROM posts WHERE user_id = ? AND started_at = ?").bind(userId, summary.startedAt as number).first<{ id: string }>();
   return { ok: true, id: row!.id };
 }
@@ -149,13 +157,26 @@ export async function deletePost(env: Env, userId: string, postId: string): Prom
 interface PostRow {
   id: string; user_id: string; username: string; display_name: string; data: string; caption: string; created_at: number;
   likes: number; liked: number; allow_copy: number; kind: string; official: number;
+  audience?: string; comments_mode?: string; reacts?: string | null; my_reacts?: string | null; comment_count?: number; can_comment?: number;
 }
+
+const EMOJIS = ["strong", "fire", "clap"] as const;
 
 export function shape(r: PostRow, me: string) {
   const mine = r.user_id === me;
+  const counts: Record<string, number> = { strong: 0, fire: 0, clap: 0 };
+  for (const part of (r.reacts ?? "").split(",")) {
+    const [e, n] = part.split(":");
+    if ((EMOJIS as readonly string[]).includes(e)) counts[e] = Number(n) || 0;
+  }
+  const myReacts = (r.my_reacts ?? "").split(",").filter((e) => (EMOJIS as readonly string[]).includes(e));
   const base = {
     id: r.id, username: r.username, displayName: r.display_name, mine, official: r.official === 1,
     caption: r.caption, createdAt: r.created_at, likes: r.likes, liked: r.liked === 1,
+    reactions: counts, myReactions: myReacts, comments: r.comment_count ?? 0,
+    canComment: r.comments_mode !== "off" && r.can_comment === 1,
+    // Only the author sees who it's for and the comment setting.
+    ...(mine ? { audience: r.audience ?? "everyone", commentsMode: r.comments_mode ?? "followers" } : {}),
   };
   // Official text announcements and weekly tips (tip = its number; the app shows it in the reader's language).
   if (r.kind === "text") return { ...base, kind: "text", copyable: false, text: String((JSON.parse(r.data) as { text?: unknown }).text ?? "") };
@@ -170,11 +191,25 @@ export function shape(r: PostRow, me: string) {
 const POST_SELECT =
   "SELECT p.id, p.user_id, pr.username, pr.display_name, pr.allow_copy, pr.official, p.kind, p.data, p.caption, p.created_at, " +
   "(SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) AS likes, " +
-  "EXISTS(SELECT 1 FROM likes l WHERE l.post_id = p.id AND l.user_id = ?1) AS liked " +
+  "EXISTS(SELECT 1 FROM likes l WHERE l.post_id = p.id AND l.user_id = ?1) AS liked, " +
+  "p.audience, p.comments_mode, " +
+  "(SELECT group_concat(rx.emoji || ':' || rx.n) FROM (SELECT emoji, COUNT(*) AS n FROM reactions r WHERE r.post_id = p.id GROUP BY emoji) rx) AS reacts, " +
+  "(SELECT group_concat(emoji) FROM reactions r WHERE r.post_id = p.id AND r.user_id = ?1) AS my_reacts, " +
+  "(SELECT COUNT(*) FROM comments c JOIN profiles cp ON cp.user_id = c.user_id WHERE c.post_id = p.id AND c.hidden = 0 AND cp.public = 1 AND cp.banned = 0 " +
+  "AND NOT EXISTS(SELECT 1 FROM blocks cb WHERE (cb.blocker_id = ?1 AND cb.blocked_id = c.user_id) OR (cb.blocker_id = c.user_id AND cb.blocked_id = ?1))) AS comment_count, " +
+  "(p.user_id = ?1 OR p.comments_mode = 'everyone' " +
+  "OR (p.comments_mode = 'followers' AND EXISTS(SELECT 1 FROM follows fc WHERE fc.follower_id = ?1 AND fc.followee_id = p.user_id)) " +
+  "OR (p.comments_mode = 'close' AND EXISTS(SELECT 1 FROM close_friends cc WHERE cc.user_id = p.user_id AND cc.friend_id = ?1))) AS can_comment " +
   "FROM posts p JOIN profiles pr ON pr.user_id = p.user_id ";
-const VISIBLE =
+export const VISIBLE =
   "p.hidden = 0 AND pr.public = 1 AND pr.banned = 0 " +
-  "AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id = ?1 AND b.blocked_id = p.user_id) OR (b.blocker_id = p.user_id AND b.blocked_id = ?1)) ";
+  "AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id = ?1 AND b.blocked_id = p.user_id) OR (b.blocker_id = p.user_id AND b.blocked_id = ?1)) " +
+  // Who the author chose: everyone, their followers, or their close friends (the author always sees their own).
+  "AND (p.user_id = ?1 OR p.audience = 'everyone' " +
+  "OR (p.audience = 'followers' AND EXISTS(SELECT 1 FROM follows fa WHERE fa.follower_id = ?1 AND fa.followee_id = p.user_id)) " +
+  "OR (p.audience = 'close' AND EXISTS(SELECT 1 FROM close_friends ca WHERE ca.user_id = p.user_id AND ca.friend_id = ?1))) ";
+/** Feeds skip people you muted (they don't know). */
+const NOT_MUTED = "AND NOT EXISTS(SELECT 1 FROM mutes mu WHERE mu.muter_id = ?1 AND mu.muted_id = p.user_id) ";
 
 /**
  * Following: posts from people you follow (and your own). Discover: recent public posts from everyone.
@@ -185,9 +220,9 @@ export async function feedPosts(env: Env, me: string, kind: "following" | "disco
   const kinds = allKinds ? "" : "AND p.kind = 'workout' ";
   const who = kind === "following"
     ? "AND (p.user_id = ?1 OR p.user_id IN (SELECT followee_id FROM follows WHERE follower_id = ?1)) "
-    // Discover is for finding people: only those who chose to be findable (and yourself).
-    : "AND (p.user_id = ?1 OR pr.discoverable = 1) ";
-  const rows = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} ${who} ${kinds} AND p.created_at < ?2 ORDER BY p.created_at DESC LIMIT ${PAGE}`)
+    // Discover is for finding people: only those who chose to be findable (and yourself), and only posts for everyone.
+    : "AND (p.user_id = ?1 OR (pr.discoverable = 1 AND p.audience = 'everyone')) ";
+  const rows = (await env.DB.prepare(`${POST_SELECT} WHERE ${VISIBLE} ${NOT_MUTED} ${who} ${kinds} AND p.created_at < ?2 ORDER BY p.created_at DESC LIMIT ${PAGE}`)
     .bind(me, cut).all<PostRow>()).results;
   return rows.map((r) => shape(r, me));
 }
@@ -200,8 +235,8 @@ export async function userPage(env: Env, me: string, username: string, allKinds 
     .bind(me, u.user_id).first();
   if (blocked) return null;
   const extra = await env.DB.prepare(
-    "SELECT pr.show_program, pr.on_boards, pr.gym_enc, s.program_id, s.level, s.streak FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE pr.user_id = ?",
-  ).bind(u.user_id).first<{ show_program: number; on_boards: number; gym_enc: string | null; program_id: string | null; level: number | null; streak: number | null }>();
+    "SELECT pr.show_program, pr.on_boards, pr.gym_enc, pr.top_lifts, s.program_id, s.level, s.streak FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE pr.user_id = ?",
+  ).bind(u.user_id).first<{ show_program: number; on_boards: number; gym_enc: string | null; top_lifts: string | null; program_id: string | null; level: number | null; streak: number | null }>();
   const counts = await env.DB.prepare(
     "SELECT (SELECT COUNT(*) FROM follows WHERE followee_id = ?1) AS followers, (SELECT COUNT(*) FROM follows WHERE follower_id = ?1) AS following, " +
       "EXISTS(SELECT 1 FROM follows WHERE follower_id = ?2 AND followee_id = ?1) AS isFollowing",
@@ -220,7 +255,48 @@ export async function userPage(env: Env, me: string, username: string, allKinds 
     programId: extra?.show_program === 1 ? extra.program_id : null,
     streak: extra?.on_boards === 1 ? extra.streak : null,
     gym: await openGym(env, u.user_id, extra?.gym_enc ?? null),
+    topLifts: readTopLifts(extra?.top_lifts ?? null),
   };
+}
+
+export interface TopLift { name: string; kg: number; reps: number; at: number }
+
+/** Checks a top-3 list from the app: at most 3, short clean names, realistic numbers. Null = invalid. */
+export function cleanTopLifts(v: unknown, now = Date.now()): TopLift[] | null {
+  if (!Array.isArray(v) || v.length > 3) return null;
+  const out: TopLift[] = [];
+  for (const x of v) {
+    if (!x || typeof x !== "object") return null;
+    const o = x as Record<string, unknown>;
+    const name = cleanText(o.name, 40);
+    const kg = typeof o.kg === "number" && Number.isFinite(o.kg) ? Math.round(o.kg * 100) / 100 : NaN;
+    const reps = typeof o.reps === "number" && Number.isInteger(o.reps) ? o.reps : NaN;
+    const at = typeof o.at === "number" && Number.isInteger(o.at) ? o.at : NaN;
+    if (name.length < 2 || !isClean(name) || LINK.test(name)) return null;
+    // Same hard limits as the app's typo check: nothing heavier than 450 kg or more than 100 reps.
+    if (!(kg >= 0 && kg <= 450) || !(reps >= 1 && reps <= 100)) return null;
+    if (!(at > 1_600_000_000_000 && at <= now + 86_400_000)) return null;
+    if (out.some((l) => l.name.toLowerCase() === name.toLowerCase())) return null;
+    out.push({ name, kg, reps, at });
+  }
+  return out;
+}
+
+/** Shows (or hides, with null or []) your top 3 lifts on your public profile. */
+export async function setTopLifts(env: Env, userId: string, body: Record<string, unknown>): Promise<boolean> {
+  if (body.lifts === null || (Array.isArray(body.lifts) && body.lifts.length === 0)) {
+    await env.DB.prepare("UPDATE profiles SET top_lifts = NULL WHERE user_id = ?").bind(userId).run();
+    return true;
+  }
+  const lifts = cleanTopLifts(body.lifts);
+  if (!lifts) return false;
+  const r = await env.DB.prepare("UPDATE profiles SET top_lifts = ? WHERE user_id = ?").bind(JSON.stringify(lifts), userId).run();
+  return (r.meta?.changes ?? 0) > 0;
+}
+
+function readTopLifts(raw: string | null): TopLift[] | null {
+  if (!raw) return null;
+  try { return cleanTopLifts(JSON.parse(raw), Number.MAX_SAFE_INTEGER); } catch { return null; }
 }
 
 async function userIdOf(env: Env, username: unknown): Promise<string | null> {
@@ -274,14 +350,25 @@ export async function blockedList(env: Env, me: string): Promise<string[]> {
     .bind(me).all<{ username: string }>()).results.map((r) => r.username);
 }
 
-const REASONS = new Set(["spam", "offensive", "harassment", "unsafe", "other"]);
+const REASONS = new Set(["spam", "offensive", "harassment", "unsafe", "fake", "other"]);
+/** After this many different people say someone's workouts look fake, they quietly leave the boards until reviewed. */
+export const FAKE_HOLD_AFTER = 3;
 
 export async function report(env: Env, me: string, body: Record<string, unknown>): Promise<boolean> {
   const reason = typeof body.reason === "string" && REASONS.has(body.reason) ? body.reason : null;
   if (!reason) return false;
   let target: string | null = null;
   let postId: string | null = null;
-  if (typeof body.postId === "string") {
+  let commentId: string | null = null;
+  if (typeof body.commentId === "string") {
+    if (!/^[0-9a-f-]{36}$/.test(body.commentId)) return false;
+    const c = await env.DB.prepare("SELECT user_id FROM comments WHERE id = ?").bind(body.commentId).first<{ user_id: string }>();
+    if (!c) return true;
+    target = c.user_id;
+    commentId = body.commentId;
+    // Kept apart from post reports ("c:" + id) so one person's report of a post and of a comment don't collide.
+    postId = `c:${commentId}`;
+  } else if (typeof body.postId === "string") {
     if (!/^[0-9a-f-]{36}$/.test(body.postId)) return false;
     const p = await env.DB.prepare("SELECT user_id FROM posts WHERE id = ?").bind(body.postId).first<{ user_id: string }>();
     if (!p) return true;
@@ -294,11 +381,20 @@ export async function report(env: Env, me: string, body: Record<string, unknown>
     if (!target || target === me) return true;
   }
   if (!target || target === me) return false;
-  await env.DB.prepare("INSERT OR IGNORE INTO reports (reporter_id, target_user_id, post_id, reason, created_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(me, target, postId, reason, Date.now()).run();
-  if (postId) {
+  await env.DB.prepare("INSERT OR IGNORE INTO reports (reporter_id, target_user_id, post_id, reason, created_at, comment_id) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(me, target, postId, reason, Date.now(), commentId).run();
+  if (commentId) {
+    const n = await env.DB.prepare("SELECT COUNT(DISTINCT reporter_id) AS n FROM reports WHERE comment_id = ?").bind(commentId).first<{ n: number }>();
+    if ((n?.n ?? 0) >= HIDE_AFTER_REPORTS) await env.DB.prepare("UPDATE comments SET hidden = 1 WHERE id = ?").bind(commentId).run();
+  } else if (postId) {
     const n = await env.DB.prepare("SELECT COUNT(DISTINCT reporter_id) AS n FROM reports WHERE post_id = ?").bind(postId).first<{ n: number }>();
     if ((n?.n ?? 0) >= HIDE_AFTER_REPORTS) await env.DB.prepare("UPDATE posts SET hidden = 1 WHERE id = ?").bind(postId).run();
+  }
+  // "Looks fake" from several different people: quietly off the boards until moderation looks (no public accusation).
+  if (reason === "fake") {
+    const n = await env.DB.prepare("SELECT COUNT(DISTINCT reporter_id) AS n FROM reports WHERE target_user_id = ? AND reason = 'fake' AND resolved = 0")
+      .bind(target).first<{ n: number }>();
+    if ((n?.n ?? 0) >= FAKE_HOLD_AFTER) await env.DB.prepare("UPDATE profiles SET boards_hold = 1 WHERE user_id = ?").bind(target).run();
   }
   return true;
 }
@@ -307,17 +403,29 @@ export async function report(env: Env, me: string, body: Record<string, unknown>
 
 export async function openReports(env: Env) {
   return (await env.DB.prepare(
-    "SELECT r.id, r.reason, r.created_at AS at, r.post_id AS postId, pr.username, p.caption, p.hidden, pr.banned, " +
+    "SELECT r.id, r.reason, r.created_at AS at, CASE WHEN r.comment_id IS NULL THEN r.post_id END AS postId, r.comment_id AS commentId, pr.username, " +
+      "COALESCE(c.text, p.caption) AS caption, COALESCE(c.hidden, p.hidden) AS hidden, pr.banned, " +
       "(SELECT COUNT(*) FROM reports x WHERE x.target_user_id = r.target_user_id AND x.resolved = 0) AS openForUser " +
-      "FROM reports r LEFT JOIN profiles pr ON pr.user_id = r.target_user_id LEFT JOIN posts p ON p.id = r.post_id " +
+      "FROM reports r LEFT JOIN profiles pr ON pr.user_id = r.target_user_id LEFT JOIN posts p ON p.id = r.post_id LEFT JOIN comments c ON c.id = r.comment_id " +
       "WHERE r.resolved = 0 ORDER BY r.created_at ASC LIMIT 50",
-  ).all<{ id: number; reason: string; at: number; postId: string | null; username: string | null; caption: string | null; hidden: number | null; banned: number | null; openForUser: number }>()).results;
+  ).all<{ id: number; reason: string; at: number; postId: string | null; commentId: string | null; username: string | null; caption: string | null; hidden: number | null; banned: number | null; openForUser: number }>()).results;
 }
 
 /** hide / show / delete a post, ban a user (hides their profile and posts), or dismiss a report. */
 export async function moderate(env: Env, action: string, reportId: number): Promise<boolean> {
-  const r = await env.DB.prepare("SELECT target_user_id, post_id FROM reports WHERE id = ?").bind(reportId).first<{ target_user_id: string; post_id: string | null }>();
+  const r = await env.DB.prepare("SELECT target_user_id, post_id, comment_id, reason FROM reports WHERE id = ?").bind(reportId)
+    .first<{ target_user_id: string; post_id: string | null; comment_id: string | null; reason: string }>();
   if (!r) return false;
+  if (r.comment_id) {
+    const doneC = env.DB.prepare("UPDATE reports SET resolved = 1 WHERE comment_id = ?").bind(r.comment_id);
+    if (action === "dismiss") { await env.DB.batch([env.DB.prepare("UPDATE comments SET hidden = 0 WHERE id = ?").bind(r.comment_id), doneC]); return true; }
+    if (action === "delete") { await env.DB.batch([env.DB.prepare("DELETE FROM comments WHERE id = ?").bind(r.comment_id), doneC]); return true; }
+  }
+  // Dismissing a "looks fake" report lifts the quiet hold on the boards.
+  if (action === "dismiss" && r.reason === "fake") {
+    await env.DB.prepare("UPDATE reports SET resolved = 1 WHERE target_user_id = ? AND reason = 'fake'").bind(r.target_user_id).run();
+    await env.DB.prepare("UPDATE profiles SET boards_hold = 0 WHERE user_id = ?").bind(r.target_user_id).run();
+  }
   const done = env.DB.prepare("UPDATE reports SET resolved = 1 WHERE id = ? OR (?2 IS NOT NULL AND post_id = ?2)").bind(reportId, r.post_id);
   switch (action) {
     case "dismiss":
@@ -391,6 +499,9 @@ export async function getShare(env: Env, code: string) {
 export function deleteSocialStatements(env: Env, userId: string): D1PreparedStatement[] {
   return [
     env.DB.prepare("DELETE FROM likes WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
+    env.DB.prepare("DELETE FROM reactions WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
+    env.DB.prepare("DELETE FROM comments WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
+    env.DB.prepare("DELETE FROM mutes WHERE muter_id = ? OR muted_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM posts WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM follows WHERE follower_id = ? OR followee_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?").bind(userId, userId),

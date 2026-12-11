@@ -193,7 +193,7 @@ export async function board(env: Env, me: string, kind: BoardKind, scope: Scope)
     level: "AND s.experience IS NOT NULL AND s.experience = (SELECT experience FROM social_stats WHERE user_id = ?1)",
   }[scope];
   const base = "FROM profiles pr JOIN social_stats s ON s.user_id = pr.user_id " +
-    `WHERE pr.public = 1 AND pr.banned = 0 AND pr.on_boards = 1 AND s.updated_at > ?2 AND ${valid} AND (pr.user_id = ?1 OR ${NOT_BLOCKED("pr.user_id")}) ${scopeSql}`;
+    `WHERE pr.public = 1 AND pr.banned = 0 AND pr.on_boards = 1 AND pr.boards_hold = 0 AND s.updated_at > ?2 AND ${valid} AND (pr.user_id = ?1 OR ${NOT_BLOCKED("pr.user_id")}) ${scopeSql}`;
   const since = Date.now() - FRESH_MS;
   const top = (await env.DB.prepare(`SELECT pr.user_id, pr.username, pr.display_name, s.goal, ${value} AS v ${base} ORDER BY v DESC, s.updated_at ASC LIMIT ?3`)
     .bind(me, since, LIMIT).all<{ user_id: string; username: string; display_name: string; goal: number; v: number }>()).results;
@@ -299,7 +299,7 @@ export type ActivityItem =
   | { kind: "follow"; username: string; displayName: string; at: number }
   | { kind: "likes"; postId: string; title: string; count: number; names: string[]; at: number }
   | { kind: "badge"; challengeId: string; at: number }
-  | { kind: "post"; postId: string; username: string; displayName: string; title: string; at: number };
+  | { kind: "post" | "record" | "comment"; postId: string; username: string; displayName: string; title: string; at: number };
 
 const ACTIVITY_DAYS = 30;
 
@@ -343,7 +343,20 @@ export async function activity(env: Env, me: string, since: number | null): Prom
       "ORDER BY p.created_at DESC LIMIT 20",
   ).bind(me, Math.max(from, now - 7 * DAY)).all<{ id: string; data: string; created_at: number; username: string; display_name: string }>()).results;
   for (const r of posts) {
-    out.push({ kind: "post", postId: r.id, username: r.username, displayName: r.display_name, title: String((JSON.parse(r.data) as { title?: unknown }).title ?? ""), at: r.created_at });
+    const d = JSON.parse(r.data) as { title?: unknown; records?: unknown };
+    const recs = Array.isArray(d.records) ? d.records.filter((x): x is string => typeof x === "string") : [];
+    // A friend set a record: one-tap kudos in the inbox.
+    if (recs.length) out.push({ kind: "record", postId: r.id, username: r.username, displayName: r.display_name, title: recs[0].slice(0, 100), at: r.created_at });
+    else out.push({ kind: "post", postId: r.id, username: r.username, displayName: r.display_name, title: String(d.title ?? ""), at: r.created_at });
+  }
+
+  // New comments on your posts.
+  const comments = (await env.DB.prepare(
+    `SELECT p.id, p.data, c.created_at, pr.username, pr.display_name FROM comments c JOIN posts p ON p.id = c.post_id JOIN profiles pr ON pr.user_id = c.user_id ` +
+      `WHERE p.user_id = ?1 AND c.user_id <> ?1 AND c.hidden = 0 AND c.created_at > ?2 AND ${visible("c.user_id")} ORDER BY c.created_at DESC LIMIT 20`,
+  ).bind(me, from).all<{ id: string; data: string; created_at: number; username: string; display_name: string }>()).results;
+  for (const r of comments) {
+    out.push({ kind: "comment", postId: r.id, username: r.username, displayName: r.display_name, title: String((JSON.parse(r.data) as { title?: unknown }).title ?? ""), at: r.created_at });
   }
   return out.sort((a, b) => b.at - a.at).slice(0, 60);
 }
