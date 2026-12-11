@@ -1032,3 +1032,90 @@ test("community 2.0: audience, reactions, comments, mute, fake reports", async (
   type Act = { items: { kind: string }[] };
   assert.ok(((await (await call("GET", "/v1/social/activity", { token: b })).json()) as Act).items.some((i) => i.kind === "record"));
 });
+
+test("community 3: duels, who-can-duel, own challenges, compare radar", async () => {
+  const a = await signIn("c3-a"), b = await signIn("c3-b"), c = await signIn("c3-c"), d = await signIn("c3-d");
+  for (const [t, u] of [[a, "c3_a"], [b, "c3_b"], [c, "c3_c"], [d, "c3_d"]]) {
+    assert.equal((await call("PUT", "/v1/social/profile", { token: t, body: { username: u, displayName: u, public: true } })).status, 200);
+  }
+  await call("POST", "/v1/social/follow", { token: a, body: { username: "c3_b" } });
+  type Duel = { id: string; status: string; incoming: boolean; mine: number; theirs: number; result: string | null };
+  const list = async (t: string) => ((await (await call("GET", "/v1/social/duels", { token: t })).json()) as { duels: Duel[]; setting: string });
+  // Default: only followers can duel you. a follows b → ok; c doesn't → same 404 as an unknown name.
+  assert.equal((await call("POST", "/v1/social/duels", { token: c, body: { username: "c3_b", metric: "workouts", days: 7 } })).status, 404);
+  assert.equal((await call("POST", "/v1/social/duels", { token: c, body: { username: "nobody_here", metric: "workouts", days: 7 } })).status, 404);
+  for (const body of [{ username: "c3_b", metric: "kg", days: 7 }, { username: "c3_b", metric: "sets", days: 5 }, { username: "c3_a", metric: "sets", days: 7 }]) {
+    assert.ok([400, 404].includes((await call("POST", "/v1/social/duels", { token: a, body })).status), JSON.stringify(body));
+  }
+  const r = await call("POST", "/v1/social/duels", { token: a, body: { username: "c3_b", metric: "sets", days: 7 } });
+  assert.equal(r.status, 200);
+  const id = ((await r.json()) as { id: string }).id;
+  assert.equal((await call("POST", "/v1/social/duels", { token: a, body: { username: "c3_b", metric: "workouts", days: 3 } })).status, 409);
+  assert.ok((await list(b)).duels.some((x) => x.id === id && x.incoming && x.status === "pending"));
+  // Only b can accept; a can only cancel.
+  assert.equal((await call("POST", `/v1/social/duels/${id}/accept`, { token: a })).status, 404);
+  assert.equal((await call("POST", `/v1/social/duels/${id}/accept`, { token: c })).status, 404);
+  assert.equal((await call("POST", `/v1/social/duels/${id}/accept`, { token: b })).status, 200);
+  // Progress is clamped to what's believable (90 sets a day).
+  await call("PUT", "/v1/social/stats", { token: a, body: { duels: { [id]: 5000 } } });
+  await call("PUT", "/v1/social/stats", { token: b, body: { duels: { [id]: 40 } } });
+  let mine = (await list(a)).duels.find((x) => x.id === id)!;
+  assert.equal(mine.status, "active");
+  assert.equal(mine.mine, 90);
+  assert.equal(mine.theirs, 40);
+  // Finished: frozen and has a result.
+  await env.DB.prepare("UPDATE duels SET ends_at = ? WHERE id = ?").bind(Date.now() - 1000, id).run();
+  await call("PUT", "/v1/social/stats", { token: b, body: { duels: { [id]: 89 } } });
+  mine = (await list(a)).duels.find((x) => x.id === id)!;
+  assert.equal(mine.result, "won");
+  assert.equal(mine.theirs, 40);
+  // Who can duel: off withdraws invites; mutual needs both follows.
+  const id2 = ((await (await call("POST", "/v1/social/duels", { token: a, body: { username: "c3_b", metric: "workouts", days: 3 } })).json()) as { id: string }).id;
+  assert.equal((await call("PUT", "/v1/social/duel-setting", { token: b, body: { mode: "nope" } })).status, 400);
+  assert.equal((await call("PUT", "/v1/social/duel-setting", { token: b, body: { mode: "off" } })).status, 200);
+  assert.ok(!(await list(b)).duels.some((x) => x.id === id2));
+  assert.equal((await list(b)).setting, "off");
+  assert.equal((await call("POST", "/v1/social/duels", { token: a, body: { username: "c3_b", metric: "workouts", days: 3 } })).status, 404);
+  await call("PUT", "/v1/social/duel-setting", { token: b, body: { mode: "mutual" } });
+  assert.equal((await call("POST", "/v1/social/duels", { token: a, body: { username: "c3_b", metric: "workouts", days: 3 } })).status, 404);
+  await call("POST", "/v1/social/follow", { token: b, body: { username: "c3_a" } });
+  assert.equal((await call("POST", "/v1/social/duels", { token: a, body: { username: "c3_b", metric: "workouts", days: 3 } })).status, 200);
+  // Blocking ends it: a blocked person can't be found.
+  await call("PUT", "/v1/social/duel-setting", { token: d, body: { mode: "everyone" } });
+  await call("POST", "/v1/social/block", { token: d, body: { username: "c3_c" } });
+  assert.equal((await call("POST", "/v1/social/duels", { token: c, body: { username: "c3_d", metric: "workouts", days: 3 } })).status, 404);
+  assert.equal((await call("GET", "/v1/social/compare/c3_d", { token: c })).status, 404);
+
+  // Compare radar: same permission; muscles validated.
+  const stats = (m: unknown) => ({ stats: { level: 3, goal: 3, days: 0, streak: 0, workouts30: 4, musclesWeek: m } });
+  await call("PUT", "/v1/social/stats", { token: a, body: stats({ chest: 12, back: 9 }) });
+  await call("PUT", "/v1/social/stats", { token: b, body: stats({ chest: 999 }) });
+  await call("PUT", "/v1/social/stats", { token: b, body: stats({ legs: 14, chest: 6 }) });
+  const cmp = (await (await call("GET", "/v1/social/compare/c3_b", { token: a })).json()) as { you: Record<string, number>; them: Record<string, number> };
+  assert.deepEqual(cmp.you, { chest: 12, back: 9 });
+  assert.deepEqual(cmp.them, { legs: 14, chest: 6 });
+
+  // Own challenges.
+  for (const body of [{ title: "x", metric: "workouts", target: 5, days: 7 }, { title: "Ten in ten", metric: "workouts", target: 999, days: 10 },
+    { title: "Ten in ten", metric: "kg", target: 5, days: 7 }, { title: "fuck this", metric: "workouts", target: 5, days: 7 }, { title: "go to spam.com", metric: "workouts", target: 5, days: 7 }]) {
+    assert.equal((await call("POST", "/v1/social/own-challenges", { token: a, body })).status, 400, JSON.stringify(body));
+  }
+  const oc = ((await (await call("POST", "/v1/social/own-challenges", { token: a, body: { title: "Ten in ten", metric: "workouts", target: 10, days: 10 } })).json()) as { id: string }).id;
+  type Own = { challenges: { id: string; joined: boolean; progress: number; members: number; top: { username: string }[] }[] };
+  const own = async (t: string) => ((await (await call("GET", "/v1/social/own-challenges", { token: t })).json()) as Own).challenges;
+  assert.ok((await own(b)).some((x) => x.id === oc));            // b follows a
+  assert.ok(!(await own(c)).some((x) => x.id === oc));           // c doesn't
+  assert.equal((await call("POST", `/v1/social/own-challenges/${oc}/join`, { token: c })).status, 404);
+  assert.equal((await call("POST", `/v1/social/own-challenges/${oc}/join`, { token: b })).status, 200);
+  await call("PUT", "/v1/social/stats", { token: b, body: { own: { [oc]: 50 } } });
+  const got = (await own(b)).find((x) => x.id === oc)!;
+  assert.equal(got.progress, 3);
+  assert.equal(got.members, 2);
+  assert.equal((await call("DELETE", `/v1/social/own-challenges/${oc}`, { token: b })).status, 404);
+  assert.equal((await call("POST", `/v1/social/own-challenges/${oc}/leave`, { token: a })).status, 404); // owner deletes instead
+  assert.equal((await call("DELETE", `/v1/social/own-challenges/${oc}`, { token: a })).status, 200);
+  assert.ok(!(await own(b)).some((x) => x.id === oc));
+  for (let i = 0; i < 3; i++) await call("POST", "/v1/social/own-challenges", { token: a, body: { title: `Week ${i}`, metric: "sets", target: 50, days: 7 } });
+  assert.equal((await call("POST", "/v1/social/own-challenges", { token: a, body: { title: "One more", metric: "sets", target: 50, days: 7 } })).status, 429);
+  assert.equal((await call("GET", "/v1/social/duels")).status, 401);
+});

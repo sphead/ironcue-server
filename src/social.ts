@@ -1,3 +1,4 @@
+import { deleteCommunity3Statements } from "./community3.ts";
 // Public profiles and feed (opt-in), follows, likes, blocks, reports; and share links for routines/programs.
 // Posts are workout summaries plus an optional short caption: no photos, no comments, no links.
 import { cleanSummary, newCode } from "./partners.ts";
@@ -114,6 +115,7 @@ export async function deleteProfile(env: Env, userId: string): Promise<void> {
     env.DB.prepare("DELETE FROM reactions WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
     env.DB.prepare("DELETE FROM comments WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
     env.DB.prepare("DELETE FROM mutes WHERE muter_id = ? OR muted_id = ?").bind(userId, userId),
+    ...deleteCommunity3Statements(env, userId),
     env.DB.prepare("DELETE FROM posts WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM follows WHERE follower_id = ? OR followee_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM social_stats WHERE user_id = ?").bind(userId),
@@ -502,6 +504,7 @@ export function deleteSocialStatements(env: Env, userId: string): D1PreparedStat
     env.DB.prepare("DELETE FROM reactions WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
     env.DB.prepare("DELETE FROM comments WHERE user_id = ? OR post_id IN (SELECT id FROM posts WHERE user_id = ?)").bind(userId, userId),
     env.DB.prepare("DELETE FROM mutes WHERE muter_id = ? OR muted_id = ?").bind(userId, userId),
+    ...deleteCommunity3Statements(env, userId),
     env.DB.prepare("DELETE FROM posts WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM follows WHERE follower_id = ? OR followee_id = ?").bind(userId, userId),
     env.DB.prepare("DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?").bind(userId, userId),
