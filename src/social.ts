@@ -200,8 +200,8 @@ export async function userPage(env: Env, me: string, username: string, allKinds 
     .bind(me, u.user_id).first();
   if (blocked) return null;
   const extra = await env.DB.prepare(
-    "SELECT pr.show_program, pr.on_boards, pr.gym_enc, s.program_id, s.level, s.streak FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE pr.user_id = ?",
-  ).bind(u.user_id).first<{ show_program: number; on_boards: number; gym_enc: string | null; program_id: string | null; level: number | null; streak: number | null }>();
+    "SELECT pr.show_program, pr.on_boards, pr.gym_enc, pr.top_lifts, s.program_id, s.level, s.streak FROM profiles pr LEFT JOIN social_stats s ON s.user_id = pr.user_id WHERE pr.user_id = ?",
+  ).bind(u.user_id).first<{ show_program: number; on_boards: number; gym_enc: string | null; top_lifts: string | null; program_id: string | null; level: number | null; streak: number | null }>();
   const counts = await env.DB.prepare(
     "SELECT (SELECT COUNT(*) FROM follows WHERE followee_id = ?1) AS followers, (SELECT COUNT(*) FROM follows WHERE follower_id = ?1) AS following, " +
       "EXISTS(SELECT 1 FROM follows WHERE follower_id = ?2 AND followee_id = ?1) AS isFollowing",
@@ -220,7 +220,48 @@ export async function userPage(env: Env, me: string, username: string, allKinds 
     programId: extra?.show_program === 1 ? extra.program_id : null,
     streak: extra?.on_boards === 1 ? extra.streak : null,
     gym: await openGym(env, u.user_id, extra?.gym_enc ?? null),
+    topLifts: readTopLifts(extra?.top_lifts ?? null),
   };
+}
+
+export interface TopLift { name: string; kg: number; reps: number; at: number }
+
+/** Checks a top-3 list from the app: at most 3, short clean names, realistic numbers. Null = invalid. */
+export function cleanTopLifts(v: unknown, now = Date.now()): TopLift[] | null {
+  if (!Array.isArray(v) || v.length > 3) return null;
+  const out: TopLift[] = [];
+  for (const x of v) {
+    if (!x || typeof x !== "object") return null;
+    const o = x as Record<string, unknown>;
+    const name = cleanText(o.name, 40);
+    const kg = typeof o.kg === "number" && Number.isFinite(o.kg) ? Math.round(o.kg * 100) / 100 : NaN;
+    const reps = typeof o.reps === "number" && Number.isInteger(o.reps) ? o.reps : NaN;
+    const at = typeof o.at === "number" && Number.isInteger(o.at) ? o.at : NaN;
+    if (name.length < 2 || !isClean(name) || LINK.test(name)) return null;
+    // Same hard limits as the app's typo check: nothing heavier than 450 kg or more than 100 reps.
+    if (!(kg >= 0 && kg <= 450) || !(reps >= 1 && reps <= 100)) return null;
+    if (!(at > 1_600_000_000_000 && at <= now + 86_400_000)) return null;
+    if (out.some((l) => l.name.toLowerCase() === name.toLowerCase())) return null;
+    out.push({ name, kg, reps, at });
+  }
+  return out;
+}
+
+/** Shows (or hides, with null or []) your top 3 lifts on your public profile. */
+export async function setTopLifts(env: Env, userId: string, body: Record<string, unknown>): Promise<boolean> {
+  if (body.lifts === null || (Array.isArray(body.lifts) && body.lifts.length === 0)) {
+    await env.DB.prepare("UPDATE profiles SET top_lifts = NULL WHERE user_id = ?").bind(userId).run();
+    return true;
+  }
+  const lifts = cleanTopLifts(body.lifts);
+  if (!lifts) return false;
+  const r = await env.DB.prepare("UPDATE profiles SET top_lifts = ? WHERE user_id = ?").bind(JSON.stringify(lifts), userId).run();
+  return (r.meta?.changes ?? 0) > 0;
+}
+
+function readTopLifts(raw: string | null): TopLift[] | null {
+  if (!raw) return null;
+  try { return cleanTopLifts(JSON.parse(raw), Number.MAX_SAFE_INTEGER); } catch { return null; }
 }
 
 async function userIdOf(env: Env, username: unknown): Promise<string | null> {

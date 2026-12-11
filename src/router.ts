@@ -5,7 +5,7 @@ import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
 import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
-import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, userPage } from "./social.ts";
+import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, setTopLifts, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage, type AdminExtra } from "./telemetry.ts";
 import { announce, makeOfficial, officialId, pin, removeOfficial, sequence, skipTip, tipsView, weekKey } from "./official.ts";
 import { pushSender, savePushToken, deletePushToken, type PushSender } from "./push.ts";
@@ -510,6 +510,14 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       if (!body) return err("bad_request", 400);
       const r = await setProfile(env, auth.user.id, body);
       return r.ok ? json({ profile: r.profile }) : err(r.error, r.error === "username_taken" ? 409 : r.error === "gym_unavailable" ? 503 : 400);
+    }
+    case "PUT /v1/social/top-lifts": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      if (!(await within(env.RL_SENSITIVE, `toplifts:${auth.user.id}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      return (await setTopLifts(env, auth.user.id, body)) ? json({ ok: true }) : err("bad_request", 400);
     }
     case "DELETE /v1/social/profile": {
       const auth = await authenticate(env, request);

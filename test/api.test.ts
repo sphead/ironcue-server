@@ -920,3 +920,33 @@ test("community: search, suggestions, boards, challenges, privacy and validation
   assert.equal(gone!.n, 0);
   env.DATA_KEY = undefined;
 });
+
+test("top 3 lifts on a profile: opt-in, validated, hidden again", async () => {
+  const a = await signIn("top-a"), b = await signIn("top-b");
+  for (const [t, u] of [[a, "top_lifter_a"], [b, "top_lifter_b"]]) {
+    assert.equal((await call("PUT", "/v1/social/profile", { token: t, body: { username: u, displayName: u, public: true } })).status, 200);
+  }
+  const at = Date.now() - 86_400_000;
+  type Page = { topLifts: { name: string; kg: number; reps: number }[] | null };
+  let page = (await (await call("GET", "/v1/social/users/top_lifter_a", { token: b })).json()) as Page;
+  assert.equal(page.topLifts, null);
+  // Bad input is refused.
+  for (const lifts of [
+    [{ name: "Bench", kg: 9999, reps: 5, at }],
+    [{ name: "Bench", kg: 80, reps: 0, at }],
+    [{ name: "Bench", kg: 80, reps: 5, at: Date.now() + 9e9 }],
+    [{ name: "fuck", kg: 80, reps: 5, at }],
+    [{ name: "www.spam.com", kg: 80, reps: 5, at }],
+    [{ name: "Bench", kg: 80, reps: 5, at }, { name: "bench", kg: 80, reps: 5, at }],
+    Array.from({ length: 4 }, (_, i) => ({ name: `Lift ${i}`, kg: 50, reps: 5, at })),
+    "nope",
+  ]) assert.equal((await call("PUT", "/v1/social/top-lifts", { token: a, body: { lifts } })).status, 400, JSON.stringify(lifts));
+  assert.equal((await call("PUT", "/v1/social/top-lifts", { token: a, body: { lifts: [{ name: "Bench Press", kg: 72.5, reps: 6, at }, { name: "Back Squat", kg: 100, reps: 5, at }] } })).status, 200);
+  page = (await (await call("GET", "/v1/social/users/top_lifter_a", { token: b })).json()) as Page;
+  assert.deepEqual(page.topLifts?.map((l) => l.name), ["Bench Press", "Back Squat"]);
+  assert.equal(page.topLifts?.[0].kg, 72.5);
+  assert.equal((await call("PUT", "/v1/social/top-lifts", { token: a, body: { lifts: null } })).status, 200);
+  page = (await (await call("GET", "/v1/social/users/top_lifter_a", { token: b })).json()) as Page;
+  assert.equal(page.topLifts, null);
+  assert.equal((await call("PUT", "/v1/social/top-lifts", { body: { lifts: null } })).status, 401);
+});
