@@ -5,6 +5,7 @@ import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
 import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
+import { addComment, deleteComment, listComments, mute, mutedList, react, setPostComments } from "./community2.ts";
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, setTopLifts, userPage } from "./social.ts";
 import { cleanupTelemetry, crash, crashDetail, forget, ping, stats, statsPage, type AdminExtra } from "./telemetry.ts";
 import { announce, makeOfficial, officialId, pin, removeOfficial, sequence, skipTip, tipsView, weekKey } from "./official.ts";
@@ -192,6 +193,41 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     r.headers.set("access-control-allow-origin", "https://ironcue.app");
     return r;
   }
+  // ---- Community 2.0: reactions, comments, post settings
+  const c2 = /^\/v1\/social\/(?:posts\/([0-9a-f-]{36})\/(reactions\/(strong|fire|clap)|comments|settings)|comments\/([0-9a-f-]{36}))$/.exec(url.pathname);
+  if (c2) {
+    const auth = await authenticate(env, request);
+    if (!auth) return err("unauthorized", 401);
+    const [, postId, sub, emoji, commentId] = c2;
+    const me = auth.user.id;
+    if (emoji && (request.method === "PUT" || request.method === "DELETE")) {
+      if (!(await within(env.RL_API, `react:${me}`))) return tooMany();
+      return (await react(env, me, postId, emoji, request.method === "PUT")) ? json({ ok: true }) : err("not_found", 404);
+    }
+    if (sub === "comments" && request.method === "GET") {
+      if (!(await within(env.RL_SEARCH, `comments:${me}`))) return tooMany();
+      const list = await listComments(env, me, postId);
+      return list ? json({ comments: list }) : err("not_found", 404);
+    }
+    if (sub === "comments" && request.method === "POST") {
+      if (!(await within(env.RL_SENSITIVE, `comment:${me}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      const r = await addComment(env, me, postId, body);
+      if (r.ok) return json({ id: r.id });
+      return err(r.error, r.error === "not_found" ? 404 : r.error === "closed" || r.error === "no_profile" ? 403 : r.error === "too_many" ? 429 : 400);
+    }
+    if (sub === "settings" && request.method === "PUT") {
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      return (await setPostComments(env, me, postId, body.comments)) ? json({ ok: true }) : err("not_found", 404);
+    }
+    if (commentId && request.method === "DELETE") {
+      return (await deleteComment(env, me, commentId)) ? json({ ok: true }) : err("not_found", 404);
+    }
+    return err("not_found", 404);
+  }
+
   const socialPath = /^\/v1\/social\/(posts|users|likes)\/([A-Za-z0-9_.-]{3,40})$/.exec(url.pathname);
   if (socialPath) {
     const auth = await authenticate(env, request);
@@ -518,6 +554,19 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const body = await readJson(request);
       if (!body) return err("bad_request", 400);
       return (await setTopLifts(env, auth.user.id, body)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+    case "POST /v1/social/mute":
+    case "POST /v1/social/unmute": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      return (await mute(env, auth.user.id, body.username, route === "POST /v1/social/mute")) ? json({ ok: true }) : err("bad_request", 400);
+    }
+    case "GET /v1/social/muted": {
+      const auth = await authenticate(env, request);
+      if (!auth) return err("unauthorized", 401);
+      return json({ muted: await mutedList(env, auth.user.id) });
     }
     case "DELETE /v1/social/profile": {
       const auth = await authenticate(env, request);

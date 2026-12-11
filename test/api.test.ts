@@ -950,3 +950,85 @@ test("top 3 lifts on a profile: opt-in, validated, hidden again", async () => {
   assert.equal(page.topLifts, null);
   assert.equal((await call("PUT", "/v1/social/top-lifts", { body: { lifts: null } })).status, 401);
 });
+
+test("community 2.0: audience, reactions, comments, mute, fake reports", async () => {
+  const a = await signIn("c2-a"), b = await signIn("c2-b"), c = await signIn("c2-c"), d = await signIn("c2-d"), e = await signIn("c2-e");
+  for (const [t, u] of [[a, "c2_a"], [b, "c2_b"], [c, "c2_c"], [d, "c2_d"], [e, "c2_e"]]) {
+    assert.equal((await call("PUT", "/v1/social/profile", { token: t, body: { username: u, displayName: u, public: true } })).status, 200);
+  }
+  const w = (min: number) => ({ startedAt: Date.now() - min * 60_000, title: "Push", minutes: 40, sets: 10, volumeKg: 3000, exercises: [], records: ["Bench 80 kg × 5"],
+    badges: [{ key: "streak_4", tier: 1 }, { key: "BAD KEY" }], live: false });
+  type Post = { id: string; reactions: Record<string, number>; myReactions: string[]; comments: number; canComment: boolean; audience?: string; workout?: { badges?: unknown[]; live?: boolean } };
+  type Feed = { posts: Post[] };
+  // b follows a; c follows nobody.
+  assert.equal((await call("POST", "/v1/social/follow", { token: b, body: { username: "c2_a" } })).status, 200);
+  const pub = ((await (await call("POST", "/v1/social/posts", { token: a, body: { summary: w(300) } })).json()) as { id: string }).id;
+  const fol = ((await (await call("POST", "/v1/social/posts", { token: a, body: { summary: w(200), audience: "followers", comments: "everyone" } })).json()) as { id: string }).id;
+  const page = async (t: string) => ((await (await call("GET", "/v1/social/users/c2_a?v=2", { token: t })).json()) as Feed).posts;
+  // Followers-only: b sees it, c doesn't (feed, profile, comments, reactions).
+  assert.ok((await page(b)).some((p) => p.id === fol));
+  assert.ok(!(await page(c)).some((p) => p.id === fol));
+  const disc = ((await (await call("GET", "/v1/social/feed?kind=discover", { token: b })).json()) as Feed).posts;
+  assert.ok(!disc.some((p) => p.id === fol));
+  assert.equal((await call("GET", `/v1/social/posts/${fol}/comments`, { token: c })).status, 404);
+  assert.equal((await call("PUT", `/v1/social/posts/${fol}/reactions/fire`, { token: c })).status, 404);
+  // Badges kept (bad keys dropped); "added later" kept; the author sees the audience, others don't.
+  const mineFol = (await page(a)).find((p) => p.id === fol)!;
+  assert.equal(mineFol.audience, "followers");
+  assert.deepEqual(mineFol.workout?.badges, [{ key: "streak_4", tier: 1 }]);
+  assert.equal(mineFol.workout?.live, false);
+  assert.equal((await page(b)).find((p) => p.id === fol)!.audience, undefined);
+
+  // Reactions: not on your own post; counted once per person.
+  assert.equal((await call("PUT", `/v1/social/posts/${pub}/reactions/fire`, { token: a })).status, 404);
+  assert.equal((await call("PUT", `/v1/social/posts/${pub}/reactions/fire`, { token: b })).status, 200);
+  assert.equal((await call("PUT", `/v1/social/posts/${pub}/reactions/fire`, { token: b })).status, 200);
+  assert.equal((await call("PUT", `/v1/social/posts/${pub}/reactions/strong`, { token: c })).status, 200);
+  let p = (await page(b)).find((x) => x.id === pub)!;
+  assert.deepEqual(p.reactions, { strong: 1, fire: 1, clap: 0 });
+  assert.deepEqual(p.myReactions, ["fire"]);
+
+  // Comments: default "followers": c can't, b can; filter, links and length enforced.
+  assert.equal((await call("POST", `/v1/social/posts/${pub}/comments`, { token: c, body: { text: "Nice!" } })).status, 403);
+  assert.equal((await call("POST", `/v1/social/posts/${pub}/comments`, { token: b, body: { text: "you b1tch" } })).status, 400);
+  assert.equal((await call("POST", `/v1/social/posts/${pub}/comments`, { token: b, body: { text: "see www.spam.com" } })).status, 400);
+  assert.equal((await call("POST", `/v1/social/posts/${pub}/comments`, { token: b, body: { text: "   " } })).status, 400);
+  const cm = await call("POST", `/v1/social/posts/${pub}/comments`, { token: b, body: { text: "Strong set! " + "x".repeat(400) } });
+  assert.equal(cm.status, 200);
+  const cid = ((await cm.json()) as { id: string }).id;
+  type Comments = { comments: { id: string; text: string; canDelete: boolean; mine: boolean }[] };
+  let list = ((await (await call("GET", `/v1/social/posts/${pub}/comments`, { token: a })).json()) as Comments).comments;
+  assert.equal(list.length, 1);
+  assert.equal(list[0].text.length, 300);
+  assert.equal(list[0].canDelete, true);  // the author of the post
+  assert.equal(((await (await call("GET", `/v1/social/posts/${pub}/comments`, { token: c })).json()) as Comments).comments[0].canDelete, false);
+  // Everyone may comment on the second post; the owner turns comments off.
+  assert.equal((await call("POST", `/v1/social/posts/${fol}/comments`, { token: b, body: { text: "Go!" } })).status, 200);
+  assert.equal((await call("PUT", `/v1/social/posts/${fol}/settings`, { token: b, body: { comments: "off" } })).status, 404);
+  assert.equal((await call("PUT", `/v1/social/posts/${fol}/settings`, { token: a, body: { comments: "off" } })).status, 200);
+  assert.equal((await call("POST", `/v1/social/posts/${fol}/comments`, { token: b, body: { text: "Again" } })).status, 403);
+  // Blocked people never see each other's comments.
+  assert.equal((await call("POST", "/v1/social/block", { token: c, body: { username: "c2_b" } })).status, 200);
+  assert.equal(((await (await call("GET", `/v1/social/posts/${pub}/comments`, { token: c })).json()) as Comments).comments.length, 0);
+  // Delete: c can't, a (post owner) can.
+  assert.equal((await call("DELETE", `/v1/social/comments/${cid}`, { token: c })).status, 404);
+  assert.equal((await call("DELETE", `/v1/social/comments/${cid}`, { token: a })).status, 200);
+  p = (await page(b)).find((x) => x.id === pub)!;
+  assert.equal(p.comments, 0);
+
+  // Mute: b no longer sees a in Following; a's profile still opens.
+  assert.equal((await call("POST", "/v1/social/mute", { token: b, body: { username: "c2_a" } })).status, 200);
+  const following = ((await (await call("GET", "/v1/social/feed", { token: b })).json()) as Feed).posts;
+  assert.ok(!following.some((x) => x.id === pub));
+  assert.ok((await page(b)).some((x) => x.id === pub));
+  assert.deepEqual(((await (await call("GET", "/v1/social/muted", { token: b })).json()) as { muted: string[] }).muted, ["c2_a"]);
+  assert.equal((await call("POST", "/v1/social/unmute", { token: b, body: { username: "c2_a" } })).status, 200);
+
+  // Three "looks fake" reports from different people: quietly off the boards.
+  for (const t of [c, d, e]) assert.equal((await call("POST", "/v1/social/report", { token: t, body: { postId: pub, reason: "fake" } })).status, 200);
+  const held = await env.DB.prepare("SELECT boards_hold FROM profiles WHERE username = 'c2_a'").first<{ boards_hold: number }>();
+  assert.equal(held?.boards_hold, 1);
+  // Activity: a sees the comment; b sees a's record as a kudos item.
+  type Act = { items: { kind: string }[] };
+  assert.ok(((await (await call("GET", "/v1/social/activity", { token: b })).json()) as Act).items.some((i) => i.kind === "record"));
+});
