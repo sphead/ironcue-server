@@ -4,7 +4,7 @@ import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
-import { answerDuel, compare, createOwn, deleteOwn, duels, duelSetting, joinOwn, ownChallenges, putDuelProgress, putMuscles, putOwnProgress, setDuelSetting, startDuel } from "./community3.ts";
+import { answerDuel, cleanupCommunity3, compare, createOwn, deleteOwn, duels, duelSetting, joinOwn, ownChallenges, putDuelProgress, putMuscles, putOwnProgress, setDuelSetting, startDuel } from "./community3.ts";
 import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
 import { addComment, deleteComment, listComments, mute, mutedList, react, setPostComments } from "./community2.ts";
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, setTopLifts, userPage } from "./social.ts";
@@ -202,6 +202,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     const [, duelsSeg, duelId, duelAction, ownSeg, ownId, ownAction, compareUser, settingSeg] = c3;
     const me = auth.user.id;
     const m = request.method;
+    if (!(await within(env.RL_API, `c3:${me}`))) return tooMany();
     if (duelsSeg && !duelId && m === "GET") return json({ duels: await duels(env, me), setting: await duelSetting(env, me) });
     if (duelsSeg && !duelId && m === "POST") {
       if (!(await within(env.RL_SENSITIVE, `duel:${me}`))) return tooMany();
@@ -248,6 +249,7 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     if (!auth) return err("unauthorized", 401);
     const [, postId, sub, emoji, commentId] = c2;
     const me = auth.user.id;
+    if (!(await within(env.RL_API, `c2:${me}`))) return tooMany();
     if (emoji && (request.method === "PUT" || request.method === "DELETE")) {
       if (!(await within(env.RL_API, `react:${me}`))) return tooMany();
       return (await react(env, me, postId, emoji, request.method === "PUT")) ? json({ ok: true }) : err("not_found", 404);
@@ -983,6 +985,7 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
     // Invite workouts that were started but never finished.
     env.DB.prepare("DELETE FROM invite_workouts WHERE finished_at IS NULL AND started_at < ?").bind(now - 86_400_000),
     ...cleanupFriends(env, now),
+    ...cleanupCommunity3(env, now),
   ]);
   await cleanupTelemetry(env);
   await purgeInactive(env, now);
