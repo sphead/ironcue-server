@@ -1,4 +1,4 @@
-import { deleteCommunity3Statements } from "./community3.ts";
+import { blockCommunity3Statements, deleteCommunity3Statements } from "./community3.ts";
 // Public profiles and feed (opt-in), follows, likes, blocks, reports; and share links for routines/programs.
 // Posts are workout summaries plus an optional short caption: no photos, no comments, no links.
 import { cleanSummary, newCode } from "./partners.ts";
@@ -340,6 +340,7 @@ export async function block(env: Env, me: string, username: unknown, on: boolean
     await env.DB.batch([
       env.DB.prepare("INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)").bind(me, them, Date.now()),
       env.DB.prepare("DELETE FROM follows WHERE (follower_id = ?1 AND followee_id = ?2) OR (follower_id = ?2 AND followee_id = ?1)").bind(me, them),
+      ...blockCommunity3Statements(env, me, them),
     ]);
   } else {
     await env.DB.prepare("DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?").bind(me, them).run();

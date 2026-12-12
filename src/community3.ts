@@ -16,6 +16,8 @@ export const PER_DAY: Record<Metric, number> = { workouts: 3, sets: 90 };
 export const DUEL_DAYS = [3, 7, 14];
 export const OPEN_DUELS_MAX = 3;          // pending + active duels you started
 export const PENDING_MS = 3 * DAY;        // an unanswered invite lapses
+export const REINVITE_MS = 7 * DAY;       // after a "no", the same person can't be asked again for a week
+export const CANCELS_PER_WEEK = 2;        // invites you took back from one person per week (stops invite-cancel-invite loops)
 export const OWN_ACTIVE_MAX = 3;          // challenges you run at once
 export const OWN_MEMBERS_MAX = 50;
 export const MUSCLE_KEY = /^[a-z_]{2,20}$/;
@@ -52,7 +54,7 @@ export async function setDuelSetting(env: Env, me: string, mode: unknown): Promi
   const r = await env.DB.prepare("UPDATE profiles SET duel_mode = ? WHERE user_id = ?").bind(mode, me).run();
   if (mode === "off") {
     // Turning duels off also withdraws invites waiting for you.
-    await env.DB.prepare("UPDATE duels SET status = 'declined' WHERE opponent_id = ? AND status = 'pending'").bind(me).run();
+    await env.DB.prepare("UPDATE duels SET status = 'withdrawn' WHERE opponent_id = ? AND status = 'pending'").bind(me).run();
   }
   return (r.meta.changes ?? 0) > 0;
 }
@@ -68,12 +70,17 @@ export async function startDuel(env: Env, me: string, body: Record<string, unkno
   const them = await reachable(env, me, body.username);
   if (!them) return { ok: false, error: "not_found" };
   const now = Date.now();
-  await expire(env, now);
+  const recent = await env.DB.prepare(
+    "SELECT COALESCE(SUM(status = 'cancelled'), 0) AS sent, COALESCE(SUM(status = 'declined'), 0) AS said_no FROM duels WHERE challenger_id = ?1 AND opponent_id = ?2 AND created_at > ?3",
+  ).bind(me, them.user_id, now - REINVITE_MS).first<{ sent: number; said_no: number }>();
+  // Same answer as "not allowed": a declined person isn't told apart from someone who switched duels off.
+  if ((recent?.said_no ?? 0) > 0) return { ok: false, error: "not_found" };
+  if ((recent?.sent ?? 0) >= CANCELS_PER_WEEK) return { ok: false, error: "too_many" };
   const open = await env.DB.prepare(
-    "SELECT (SELECT COUNT(*) FROM duels WHERE challenger_id = ?1 AND (status = 'pending' OR (status = 'active' AND ends_at > ?3))) AS mine, " +
+    "SELECT (SELECT COUNT(*) FROM duels WHERE challenger_id = ?1 AND ((status = 'pending' AND created_at > ?4) OR (status = 'active' AND ends_at > ?3))) AS mine, " +
       "(SELECT COUNT(*) FROM duels WHERE ((challenger_id = ?1 AND opponent_id = ?2) OR (challenger_id = ?2 AND opponent_id = ?1)) " +
-      " AND (status = 'pending' OR (status = 'active' AND ends_at > ?3))) AS pair",
-  ).bind(me, them.user_id, now).first<{ mine: number; pair: number }>();
+      " AND ((status = 'pending' AND created_at > ?4) OR (status = 'active' AND ends_at > ?3))) AS pair",
+  ).bind(me, them.user_id, now, now - PENDING_MS).first<{ mine: number; pair: number }>();
   if ((open?.pair ?? 0) > 0) return { ok: false, error: "exists" };
   if ((open?.mine ?? 0) >= OPEN_DUELS_MAX) return { ok: false, error: "too_many" };
   const id = crypto.randomUUID();
@@ -82,18 +89,33 @@ export async function startDuel(env: Env, me: string, body: Record<string, unkno
   return { ok: true, id };
 }
 
-async function expire(env: Env, now: number) {
-  await env.DB.prepare("UPDATE duels SET status = 'declined' WHERE status = 'pending' AND created_at < ?").bind(now - PENDING_MS).run();
+/** Nightly: unanswered invites lapse (not counted as a "no"); old duels and challenges are deleted (keep only what's needed). */
+export function cleanupCommunity3(env: Env, now: number): D1PreparedStatement[] {
+  const keep = now - 30 * DAY;
+  return [
+    env.DB.prepare("UPDATE duels SET status = 'lapsed' WHERE status = 'pending' AND created_at < ?").bind(now - PENDING_MS),
+    env.DB.prepare("DELETE FROM duels WHERE (status = 'active' AND ends_at < ?1) OR (status IN ('declined', 'cancelled', 'lapsed', 'withdrawn') AND created_at < ?1)").bind(keep),
+    env.DB.prepare("DELETE FROM own_challenge_members WHERE challenge_id IN (SELECT id FROM own_challenges WHERE ends_at < ?)").bind(keep),
+    env.DB.prepare("DELETE FROM own_challenges WHERE ends_at < ?").bind(keep),
+  ];
+}
+
+/** Blocking ends duels between the two and takes each out of the other's challenges. */
+export function blockCommunity3Statements(env: Env, me: string, them: string): D1PreparedStatement[] {
+  return [
+    env.DB.prepare("UPDATE duels SET status = 'cancelled' WHERE status IN ('pending', 'active') AND ((challenger_id = ?1 AND opponent_id = ?2) OR (challenger_id = ?2 AND opponent_id = ?1))").bind(me, them),
+    env.DB.prepare("DELETE FROM own_challenge_members WHERE (user_id = ?2 AND challenge_id IN (SELECT id FROM own_challenges WHERE owner_id = ?1)) " +
+      "OR (user_id = ?1 AND challenge_id IN (SELECT id FROM own_challenges WHERE owner_id = ?2))").bind(me, them),
+  ];
 }
 
 /** accept / decline (the invited person) or cancel (the sender, while pending). */
 export async function answerDuel(env: Env, me: string, id: string, action: string): Promise<boolean> {
   if (!ID.test(id)) return false;
   const now = Date.now();
-  await expire(env, now);
-  const d = await env.DB.prepare("SELECT challenger_id, opponent_id, days, status FROM duels WHERE id = ?").bind(id)
-    .first<{ challenger_id: string; opponent_id: string; days: number; status: string }>();
-  if (!d || d.status !== "pending") return false;
+  const d = await env.DB.prepare("SELECT challenger_id, opponent_id, days, status, created_at FROM duels WHERE id = ?").bind(id)
+    .first<{ challenger_id: string; opponent_id: string; days: number; status: string; created_at: number }>();
+  if (!d || d.status !== "pending" || d.created_at <= now - PENDING_MS) return false;
   if (action === "cancel") {
     if (d.challenger_id !== me) return false;
     await env.DB.prepare("UPDATE duels SET status = 'cancelled' WHERE id = ? AND status = 'pending'").bind(id).run();
@@ -121,12 +143,12 @@ export interface DuelView {
 /** Your duels: pending (both ways), active, and finished in the last 14 days. */
 export async function duels(env: Env, me: string): Promise<DuelView[]> {
   const now = Date.now();
-  await expire(env, now);
   const rows = (await env.DB.prepare(
     "SELECT d.*, pr.username, pr.display_name FROM duels d JOIN profiles pr ON pr.user_id = CASE WHEN d.challenger_id = ?1 THEN d.opponent_id ELSE d.challenger_id END " +
       "WHERE (d.challenger_id = ?1 OR d.opponent_id = ?1) AND pr.public = 1 AND pr.banned = 0 " +
-      "AND (d.status = 'pending' OR (d.status = 'active' AND d.ends_at > ?2)) ORDER BY d.created_at DESC LIMIT 30",
-  ).bind(me, now - 14 * DAY).all<{
+      "AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id = ?1 AND b.blocked_id = pr.user_id) OR (b.blocker_id = pr.user_id AND b.blocked_id = ?1)) " +
+      "AND ((d.status = 'pending' AND d.created_at > ?3) OR (d.status = 'active' AND d.ends_at > ?2)) ORDER BY d.created_at DESC LIMIT 30",
+  ).bind(me, now - 14 * DAY, now - PENDING_MS).all<{
     id: string; challenger_id: string; metric: Metric; days: number; status: string; starts_at: number | null; ends_at: number | null;
     c_progress: number; o_progress: number; username: string; display_name: string;
   }>()).results;
@@ -157,7 +179,7 @@ export async function putDuelProgress(env: Env, me: string, raw: unknown): Promi
   for (const [id, v] of Object.entries(raw as Record<string, unknown>).slice(0, 6)) {
     const n = int(v, 0, 100_000);
     if (!ID.test(id) || n === null) continue;
-    const d = await env.DB.prepare("SELECT challenger_id, opponent_id, metric, starts_at FROM duels WHERE id = ? AND status = 'active' AND ends_at > ?")
+    const d = await env.DB.prepare("SELECT challenger_id, opponent_id, metric, starts_at FROM duels WHERE id = ? AND status = 'active' AND ends_at > ? AND starts_at IS NOT NULL")
       .bind(id, now).first<{ challenger_id: string; opponent_id: string; metric: Metric; starts_at: number }>();
     if (!d) continue;
     const col = d.challenger_id === me ? "c_progress" : d.opponent_id === me ? "o_progress" : null;
@@ -196,9 +218,10 @@ export async function createOwn(env: Env, me: string, body: Record<string, unkno
 
 /** A challenge `me` may see: own, joined, or run by someone they follow (not blocked, profile public). */
 const OWN_VISIBLE =
-  "pr.public = 1 AND pr.banned = 0 AND (c.owner_id = ?1 OR EXISTS(SELECT 1 FROM own_challenge_members m2 WHERE m2.challenge_id = c.id AND m2.user_id = ?1) " +
-  "OR (EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ?1 AND f.followee_id = c.owner_id) " +
-  "AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id = ?1 AND b.blocked_id = c.owner_id) OR (b.blocker_id = c.owner_id AND b.blocked_id = ?1))))";
+  "pr.public = 1 AND pr.banned = 0 " +
+  "AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id = ?1 AND b.blocked_id = c.owner_id) OR (b.blocker_id = c.owner_id AND b.blocked_id = ?1)) " +
+  "AND (c.owner_id = ?1 OR EXISTS(SELECT 1 FROM own_challenge_members m2 WHERE m2.challenge_id = c.id AND m2.user_id = ?1) " +
+  "OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ?1 AND f.followee_id = c.owner_id))";
 
 export async function ownChallenges(env: Env, me: string) {
   const now = Date.now();

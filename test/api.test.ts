@@ -1119,3 +1119,51 @@ test("community 3: duels, who-can-duel, own challenges, compare radar", async ()
   assert.equal((await call("POST", "/v1/social/own-challenges", { token: a, body: { title: "One more", metric: "sets", target: 50, days: 7 } })).status, 429);
   assert.equal((await call("GET", "/v1/social/duels")).status, 401);
 });
+
+test("community 3 hardening: a 'no' holds for a week, no invite-cancel loops, blocking ends duels and challenges", async () => {
+  const a = await signIn("c3h-a"), b = await signIn("c3h-b"), c = await signIn("c3h-c");
+  for (const [t, u] of [[a, "c3h_a"], [b, "c3h_b"], [c, "c3h_c"]]) {
+    assert.equal((await call("PUT", "/v1/social/profile", { token: t, body: { username: u, displayName: u, public: true } })).status, 200);
+  }
+  for (const t of [a, b, c]) await call("PUT", "/v1/social/duel-setting", { token: t, body: { mode: "everyone" } });
+  const start = async (t: string, u: string) => call("POST", "/v1/social/duels", { token: t, body: { username: u, metric: "workouts", days: 3 } });
+  const idOf = async (r: Response) => ((await r.json()) as { id: string }).id;
+  type D = { duels: { id: string }[] };
+  const list = async (t: string) => ((await (await call("GET", "/v1/social/duels", { token: t })).json()) as D).duels;
+
+  // b says no → a can't ask again this week (same 404 as "not allowed").
+  const d1 = await idOf(await start(a, "c3h_b"));
+  assert.equal((await call("POST", `/v1/social/duels/${d1}/decline`, { token: b })).status, 200);
+  assert.equal((await start(a, "c3h_b")).status, 404);
+  // c: invite, take back, invite, take back → the third ask is refused.
+  for (let i = 0; i < 2; i++) {
+    const id = await idOf(await start(a, "c3h_c"));
+    assert.equal((await call("POST", `/v1/social/duels/${id}/cancel`, { token: a })).status, 200);
+  }
+  assert.equal((await start(a, "c3h_c")).status, 429);
+  // An invite older than 3 days can't be accepted and isn't listed.
+  const old = await idOf(await start(c, "c3h_b"));
+  await env.DB.prepare("UPDATE duels SET created_at = ? WHERE id = ?").bind(Date.now() - 4 * 86_400_000, old).run();
+  assert.ok(!(await list(b)).some((x) => x.id === old));
+  assert.equal((await call("POST", `/v1/social/duels/${old}/accept`, { token: b })).status, 404);
+
+  // Blocking: the active duel ends for both, and each leaves the other's challenges.
+  const d2 = await idOf(await start(b, "c3h_c"));
+  assert.equal((await call("POST", `/v1/social/duels/${d2}/accept`, { token: c })).status, 200);
+  await call("POST", "/v1/social/follow", { token: c, body: { username: "c3h_b" } });
+  const oc = await idOf(await call("POST", "/v1/social/own-challenges", { token: b, body: { title: "Three this week", metric: "workouts", target: 3, days: 7 } }));
+  assert.equal((await call("POST", `/v1/social/own-challenges/${oc}/join`, { token: c })).status, 200);
+  await call("POST", "/v1/social/block", { token: b, body: { username: "c3h_c" } });
+  assert.ok(!(await list(b)).some((x) => x.id === d2));
+  assert.ok(!(await list(c)).some((x) => x.id === d2));
+  const ownC = ((await (await call("GET", "/v1/social/own-challenges", { token: c })).json()) as { challenges: { id: string }[] }).challenges;
+  assert.ok(!ownC.some((x) => x.id === oc));
+  assert.equal((await env.DB.prepare("SELECT COUNT(*) AS n FROM own_challenge_members WHERE challenge_id = ? AND user_id <> (SELECT owner_id FROM own_challenges WHERE id = ?)").bind(oc, oc).first<{ n: number }>())!.n, 0);
+  await call("PUT", "/v1/social/stats", { token: c, body: { duels: { [d2]: 2 } } });
+  assert.equal((await env.DB.prepare("SELECT o_progress FROM duels WHERE id = ?").bind(d2).first<{ o_progress: number }>())!.o_progress, 0);
+
+  // Nightly clean-up deletes old ones.
+  await env.DB.prepare("UPDATE duels SET created_at = ?, ends_at = ? WHERE id = ?").bind(Date.now() - 40 * 86_400_000, Date.now() - 35 * 86_400_000, d1).run();
+  await cleanup(env);
+  assert.equal(await env.DB.prepare("SELECT 1 AS x FROM duels WHERE id = ?").bind(d1).first(), null);
+});
