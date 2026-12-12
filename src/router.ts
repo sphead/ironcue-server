@@ -4,6 +4,7 @@ import { googlePlay, type PlayApi } from "./play.ts";
 import { linkGooglePurchase, proStatus } from "./pro.ts";
 import { backupData, backupMeta, MAX_BACKUP_BYTES, putBackup } from "./backup.ts";
 import { cleanCrewProgram, cleanScore, cleanSummary, cleanSync, createInvite, crewIdOf, crewOf, deleteActivity, feed, joinCrew, kick, leaveCrew, normalizeCode, putActivity, putScore, scores, setCrewProgram, setSync, setWeeklyGoal, type ProCheck } from "./partners.ts";
+import { answerDuel, compare, createOwn, deleteOwn, duels, duelSetting, joinOwn, ownChallenges, putDuelProgress, putMuscles, putOwnProgress, setDuelSetting, startDuel } from "./community3.ts";
 import { activity, board, challenges, cleanQuery, joinChallenge, putProgress, putStats, searchPeople, searchRoutines, suggestions, type BoardKind, type Scope } from "./community.ts";
 import { addComment, deleteComment, listComments, mute, mutedList, react, setPostComments } from "./community2.ts";
 import { block, blockedList, cleanShare, createPost, createShare, deletePost, deleteProfile, feedPosts, follow, getProfile, getShare, like, moderate, openReports, report, setProfile, setTopLifts, userPage } from "./social.ts";
@@ -193,6 +194,53 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
     r.headers.set("access-control-allow-origin", "https://ironcue.app");
     return r;
   }
+  // ---- Community 3: duels, own challenges, compare, who-can-duel
+  const c3 = /^\/v1\/social\/(?:(duels)(?:\/([0-9a-f-]{36})\/(accept|decline|cancel))?|(own-challenges)(?:\/([0-9a-f-]{36})(?:\/(join|leave))?)?|compare\/([a-z0-9_.]{3,20})|(duel-setting))$/.exec(url.pathname);
+  if (c3) {
+    const auth = await authenticate(env, request);
+    if (!auth) return err("unauthorized", 401);
+    const [, duelsSeg, duelId, duelAction, ownSeg, ownId, ownAction, compareUser, settingSeg] = c3;
+    const me = auth.user.id;
+    const m = request.method;
+    if (duelsSeg && !duelId && m === "GET") return json({ duels: await duels(env, me), setting: await duelSetting(env, me) });
+    if (duelsSeg && !duelId && m === "POST") {
+      if (!(await within(env.RL_SENSITIVE, `duel:${me}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      const r = await startDuel(env, me, body);
+      if (r.ok) return json({ id: r.id });
+      return err(r.error, r.error === "not_found" ? 404 : r.error === "too_many" ? 429 : r.error === "exists" ? 409 : 400);
+    }
+    if (duelId && m === "POST") {
+      if (!(await within(env.RL_SENSITIVE, `duel:${me}`))) return tooMany();
+      return (await answerDuel(env, me, duelId, duelAction)) ? json({ duels: await duels(env, me) }) : err("not_found", 404);
+    }
+    if (ownSeg && !ownId && m === "GET") return json({ challenges: await ownChallenges(env, me) });
+    if (ownSeg && !ownId && m === "POST") {
+      if (!(await within(env.RL_SENSITIVE, `own:${me}`))) return tooMany();
+      const body = await readJson(request);
+      if (!body) return err("bad_request", 400);
+      const r = await createOwn(env, me, body);
+      if (r.ok) return json({ id: r.id });
+      return err(r.error, r.error === "no_profile" ? 403 : r.error === "too_many" ? 429 : 400);
+    }
+    if (ownId && ownAction && m === "POST") {
+      if (!(await within(env.RL_SENSITIVE, `own:${me}`))) return tooMany();
+      return (await joinOwn(env, me, ownId, ownAction === "join")) ? json({ challenges: await ownChallenges(env, me) }) : err("not_found", 404);
+    }
+    if (ownId && !ownAction && m === "DELETE") return (await deleteOwn(env, me, ownId)) ? json({ ok: true }) : err("not_found", 404);
+    if (compareUser && m === "GET") {
+      if (!(await within(env.RL_SEARCH, `compare:${me}`))) return tooMany();
+      const r = await compare(env, me, compareUser);
+      return r ? json(r) : err("not_found", 404);
+    }
+    if (settingSeg && m === "PUT") {
+      const body = await readJson(request);
+      return body && (await setDuelSetting(env, me, body.mode)) ? json({ ok: true }) : err("bad_request", 400);
+    }
+    return err("not_found", 404);
+  }
+
   // ---- Community 2.0: reactions, comments, post settings
   const c2 = /^\/v1\/social\/(?:posts\/([0-9a-f-]{36})\/(reactions\/(strong|fire|clap)|comments|settings)|comments\/([0-9a-f-]{36}))$/.exec(url.pathname);
   if (c2) {
@@ -644,10 +692,13 @@ export async function handle(request: Request, env: Env, deps: Partial<Deps> = {
       const body = await readJson(request);
       if (!body) return err("bad_request", 400);
       await putProgress(env, auth.user.id, body.challenges);
+      await putDuelProgress(env, auth.user.id, body.duels);
+      await putOwnProgress(env, auth.user.id, body.own);
       if (body.stats === undefined) return json({ ok: true, stats: false });
       const st = body.stats && typeof body.stats === "object" && !Array.isArray(body.stats) ? (body.stats as Record<string, unknown>) : null;
       if (!st) return err("bad_request", 400);
       const r = await putStats(env, auth.user.id, auth.user.created_at, st);
+      if (r.ok) await putMuscles(env, auth.user.id, st.musclesWeek);
       if (!r.ok && r.error === "bad_request") return err("bad_request", 400);
       return json({ ok: true, stats: r.ok });
     }
